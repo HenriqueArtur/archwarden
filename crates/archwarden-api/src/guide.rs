@@ -804,10 +804,13 @@ fn requirements(kind: &CompiledRuleKind, rust: bool) -> Vec<String> {
             symbol,
             imported_from,
             with_options,
+            except,
         } => {
             // One sentence about one call: appending rather than adding a
-            // line, which would read as a second obligation.
-            vec![format!(
+            // line, which would read as a second obligation. The exceptions
+            // too -- an agent writing one of them has to know it is one.
+            // Issue #184.
+            let mut line = format!(
                 "files matching `{}` must call `{symbol}`, imported from \
                  `{imported_from}`{}",
                 file_pattern.as_str(),
@@ -816,7 +819,11 @@ fn requirements(kind: &CompiledRuleKind, rust: bool) -> Vec<String> {
                         .iter()
                         .map(|(key, value)| (key, value.as_ref()))
                 )
-            )]
+            );
+            if !except.is_empty() {
+                let _ = write!(line, ", except {}", join(except.patterns()));
+            }
+            vec![line]
         }
     }
 }
@@ -1394,6 +1401,7 @@ mod tests {
                 symbol: "Event.save".to_owned(),
                 imported_from: "@org/events".to_owned(),
                 with_options: Vec::new(),
+                except: archwarden_core::glob::PathSet::default(),
             },
             CompiledRuleKind::ExportShape(archwarden_core::compiled::ExportShape {
                 forbid_default: true,
@@ -1983,6 +1991,38 @@ mod tests {
         assert!(markdown.contains("may render `CheckoutForm`"), "{markdown}");
     }
 
+    /// Issue #184. The exceptions are part of the obligation: an agent writing
+    /// the login route has to know it is one of them, and one writing a sixth
+    /// public route has to know it is not.
+    #[test]
+    fn a_call_obligations_exceptions_are_in_the_sentence() {
+        let config = config(vec![rule(
+            "routes-declare-permission",
+            None,
+            &["apps/api/src/http/**"],
+            CompiledRuleKind::CallObligation {
+                file_pattern: Pattern::compile(r"^(get|post)\.ts$").expect("valid"),
+                symbol: "can".to_owned(),
+                imported_from: "@org/http/can".to_owned(),
+                with_options: Vec::new(),
+                except: PathSet::compile([
+                    "apps/api/src/http/Auth/**".to_owned(),
+                    "apps/api/src/http/User/me/get.ts".to_owned(),
+                ])
+                .expect("valid globs"),
+            },
+        )]);
+
+        let markdown = sentences(&config, None, &[]);
+        assert!(
+            markdown.contains(
+                "must call `can`, imported from `@org/http/can`, except \
+                 `apps/api/src/http/Auth/**` or `apps/api/src/http/User/me/get.ts`"
+            ),
+            "{markdown}"
+        );
+    }
+
     /// Issue #164. An agent reads the guide before it writes, so a call whose
     /// options are missing from the sentence is a call it writes wrong -- and
     /// the same clause is what the failure says, because a rule worded one way
@@ -2001,6 +2041,7 @@ mod tests {
                     ("PAY_IN_MEMORY".to_owned(), None),
                     ("strict".to_owned(), Some("true".to_owned())),
                 ],
+                except: archwarden_core::glob::PathSet::default(),
             },
         )]);
 
@@ -2139,6 +2180,7 @@ mod tests {
                     symbol: "Event.save".to_owned(),
                     imported_from: "@org/domain/event".to_owned(),
                     with_options: Vec::new(),
+                    except: archwarden_core::glob::PathSet::default(),
                 },
             ),
         ]);

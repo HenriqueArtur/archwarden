@@ -27,6 +27,13 @@ findings that were always false will go away. The cache rebuilds itself once.
 
 ### Added
 
+- **`call-obligation` takes `except`**: path globs naming the files where the
+  call is rightly absent — the login route that authorises nothing. An
+  excepted file is out of the rule's population on every surface, and
+  `agent-guide` names the exceptions in the rule's sentence. The baseline says
+  "wrong, not fixed yet"; this says "right, and here is the whole list", in a
+  diff somebody reviews. `config doctor` warns with `except-matches-nothing`
+  about an entry that matches no file the rule covers. Issue #184.
 - **`CommonJS` is read.** `require('./x')` is an import wherever it is written,
   binding the names it is assigned to (`const { a } = require('./x')` imports
   `a`), and `require(name)` is an import this cannot read, on the terms

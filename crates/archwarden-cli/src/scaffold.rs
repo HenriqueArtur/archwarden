@@ -561,6 +561,7 @@ mod tests {
                         ("PAY_IN_MEMORY".to_owned(), None),
                         ("strict".to_owned(), Some("true".to_owned())),
                     ],
+                    except: archwarden_core::glob::PathSet::default(),
                 },
             )],
             crate::report::Format::Text,

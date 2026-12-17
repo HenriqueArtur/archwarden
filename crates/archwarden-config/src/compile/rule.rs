@@ -242,6 +242,7 @@ pub(super) fn compile_rule(
             symbol: r.must_call.symbol.clone(),
             imported_from: r.must_call.imported_from.clone(),
             with_options: r.must_call.with_options.pairs(),
+            except: globs(&id, "except", &r.except)?,
         },
     };
 

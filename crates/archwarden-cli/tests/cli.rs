@@ -4236,6 +4236,54 @@ fn a_session_in_an_ungoverned_repository_is_told_nothing() {
 // repository reads and writes are deliberate siblings whose names say what the
 // action does and not how it travels.
 
+/// Issue #184, end to end. Every authenticated route declares the permission
+/// it needs, and the login route is the one place that is rightly absent: an
+/// exception, written in the config in front of a reviewer, rather than a
+/// baseline entry that reads exactly like the bug next to it.
+#[test]
+fn a_call_obligation_exempts_the_files_it_names_and_no_other() {
+    let dir = repo(&[
+        (
+            "arch.config.json",
+            r#"{"version":0,"rules":[
+                {"type":"call-obligation","id":"routes-declare-permission","level":"error",
+                 "roots":["src/http/**"],"file_pattern":"^(get|post)\\.ts$",
+                 "except":["src/http/Auth/**","src/http/Gone/**"],
+                 "must_call":{"symbol":"can","imported_from":"../../can"}}]}"#,
+        ),
+        ("src/can.ts", "export function can() {}\n"),
+        ("src/http/Auth/post.ts", "export const POST = () => 1;\n"),
+        ("src/http/Orders/post.ts", "export const POST = () => 1;\n"),
+    ]);
+
+    let output = archwarden()
+        .current_dir(dir.path())
+        .args(["check", "--format", "json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .stdout
+        .clone();
+    let report: serde_json::Value = serde_json::from_slice(&output).expect("JSON");
+    let flagged: Vec<&str> = report["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .filter_map(|finding| finding["path"].as_str())
+        .collect();
+    assert_eq!(flagged, ["src/http/Orders/post.ts"], "{report}");
+
+    // And an exception exempting nothing is named, before a file arrives to
+    // be exempted by it.
+    archwarden()
+        .current_dir(dir.path())
+        .args(["config", "doctor"])
+        .assert()
+        .stdout(contains("except-matches-nothing"))
+        .stdout(contains("`src/http/Gone/**`"))
+        .stdout(contains("`src/http/Auth/**`").not());
+}
+
 /// The reported case, end to end. Two sibling files, one importing the HTTP
 /// connection and one not, and a rule that must catch exactly the first.
 #[test]

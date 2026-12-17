@@ -1469,6 +1469,32 @@ to a helper in another file, the rule will not follow through. Workaround:
 scope the rule to a folder shape where the call is expected to be direct
 (e.g., route handlers, not the helpers they use).
 
+### `except`: the places the call is rightly absent
+
+```json
+{ "type": "call-obligation",
+  "id": "every-authenticated-route-declares-its-permission",
+  "roots": ["apps/api/src/http/**"],
+  "file_pattern": "^(get|post|put|patch|delete)\\.ts$",
+  "must_call": { "symbol": "can", "imported_from": "@org/http/src/can" },
+  "except": ["apps/api/src/http/Auth/**", "apps/api/src/http/User/me/get.ts"] }
+```
+
+Path globs, matched against the file, with the semantics `no-passthrough`'s
+`except` has. An excepted file is **out of the population**, not a finding
+suppressed: `describe`, the pre-write hook and `explain` all say the rule is not
+about it, and `agent-guide` names the exceptions in the rule's sentence.
+
+**Not the baseline.** The baseline says *"this is wrong and not fixed yet"*;
+`except` says *"this is right, and here is the whole list of where"*. The login
+route that authorises nothing is the rule working as intended, and put in the
+baseline it is indistinguishable from the entry beside it that is a real bug.
+A sixth public route means writing its path here, in a diff somebody reviews.
+
+`config doctor` reports `except-matches-nothing` for an entry that matches no
+file the rule covers — a renamed route leaves an entry that exempts nothing
+today and whatever lands at that path tomorrow. Issue #184.
+
 **Cannot express**: ordering of calls, argument values, conditional
 obligations ("call `Event.save` only when the body has X"). Those cross
 into program analysis territory and are out of scope.

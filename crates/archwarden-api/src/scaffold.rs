@@ -731,6 +731,7 @@ mod tests {
                 symbol: "Event.save".to_owned(),
                 imported_from: "@org/domain/event".to_owned(),
                 with_options: Vec::new(),
+                except: archwarden_core::glob::PathSet::default(),
             },
         )]);
 
@@ -764,6 +765,7 @@ mod tests {
                     ("PAY_IN_MEMORY".to_owned(), None),
                     ("strict".to_owned(), Some("true".to_owned())),
                 ],
+                except: archwarden_core::glob::PathSet::default(),
             },
         )]);
 

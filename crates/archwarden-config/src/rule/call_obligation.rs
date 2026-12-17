@@ -69,6 +69,20 @@ pub struct CallObligationRule {
     /// `zod/v4` as it does everywhere else.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub when_importing_packages: Vec<String>,
+    /// Files exempted, as path globs: the closed list of places the call is
+    /// rightly absent.
+    ///
+    /// The opposite statement to the baseline. An entry there says "this is
+    /// wrong and not fixed yet"; an entry here says "this is right, and here
+    /// is the whole list of where". A login route that authorises nothing is
+    /// the rule working as intended, and putting it in the baseline makes the
+    /// one entry that *is* a bug indistinguishable from the four that are
+    /// not. A new exception is written here, in front of a reviewer.
+    ///
+    /// The same semantics as `no-passthrough`'s `except`. `config doctor`
+    /// warns about an entry that matches no file the rule covers. Issue #184.
+    #[serde(default, skip_serializing_if = "Patterns::is_empty")]
+    pub except: Patterns,
 }
 
 /// The call a `call-obligation` rule requires.

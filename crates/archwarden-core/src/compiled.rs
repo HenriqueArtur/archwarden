@@ -311,6 +311,9 @@ pub enum CompiledRuleKind {
         /// A key with `None` asks only that it be there. Empty means the rule
         /// does not ask, which is what every rule written before #164 does.
         with_options: Vec<(String, Option<String>)>,
+        /// Files exempted, as globs: the closed list of places the call is
+        /// rightly absent. Empty for every rule written before #184.
+        except: PathSet,
     },
     /// A capability that may only be reached from one place.
     ///
@@ -1324,6 +1327,7 @@ mod tests {
                 symbol: "Event.save".to_owned(),
                 imported_from: "@org/domain".to_owned(),
                 with_options: Vec::new(),
+                except: PathSet::default(),
             },
         ];
 

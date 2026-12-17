@@ -1014,6 +1014,10 @@
                 "type": "string"
               }
             },
+            "except": {
+              "description": "Files exempted, as path globs: the closed list of places the call is\nrightly absent.\n\nThe opposite statement to the baseline. An entry there says \"this is\nwrong and not fixed yet\"; an entry here says \"this is right, and here\nis the whole list of where\". A login route that authorises nothing is\nthe rule working as intended, and putting it in the baseline makes the\none entry that *is* a bug indistinguishable from the four that are\nnot. A new exception is written here, in front of a reviewer.\n\nThe same semantics as `no-passthrough`'s `except`. `config doctor`\nwarns about an entry that matches no file the rule covers. Issue #184.",
+              "$ref": "#/$defs/OneOrMany"
+            },
             "type": {
               "type": "string",
               "const": "call-obligation"

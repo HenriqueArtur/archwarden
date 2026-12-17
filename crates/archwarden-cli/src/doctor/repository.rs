@@ -441,6 +441,57 @@ pub(super) fn pattern_matches_nothing(
     dir_pattern_matches_nothing(config, rule, tree, concerns);
 }
 
+/// A `call-obligation` exception that matches no file the rule covers.
+///
+/// An exception is a closed list written in front of a reviewer, and a list
+/// nobody prunes grows quietly: the route was renamed, the entry still exempts
+/// a path that is not there, and the next file to land at it is exempt
+/// without anyone having said so. One concern per entry, because each is a
+/// separate deletion. Issue #184.
+pub(super) fn except_matches_nothing(
+    config: &CompiledConfig,
+    rule: &CompiledRule,
+    tree: &RepoTree,
+    concerns: &mut Vec<Concern>,
+) {
+    let CompiledRuleKind::CallObligation {
+        file_pattern,
+        except,
+        ..
+    } = &rule.kind
+    else {
+        return;
+    };
+
+    for entry in except.patterns() {
+        // Already compiled once, as part of the set: this cannot fail, and a
+        // glob that somehow did would be the compile step's to report.
+        let Ok(one) = archwarden_core::glob::PathSet::compile([entry.clone()]) else {
+            continue;
+        };
+        let covers = in_scope(config, rule, tree)
+            .any(|file| file_pattern.is_match(&file.name) && one.is_match(file.path.as_path()));
+        if covers {
+            continue;
+        }
+
+        concerns.push(Concern {
+            code: "except-matches-nothing",
+            level: Level::Warning,
+            rule_id: Some(rule.id.clone()),
+            path: None,
+            message: format!(
+                "the exception `{entry}` matches no file this rule covers, so it \
+                 exempts nothing today and whatever lands there tomorrow"
+            ),
+            fix: "delete the entry, or correct it to the file it was written for \
+                  -- an exception is matched against the file's path, and only \
+                  files matching `file_pattern` are the rule's to exempt"
+                .to_owned(),
+        });
+    }
+}
+
 /// The same silent failure, one level up: a `dir_pattern` that matches no
 /// directory in scope stops the rule applying to anything at all.
 ///
