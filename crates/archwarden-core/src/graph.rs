@@ -29,8 +29,8 @@
 //! this shape of whole-graph traversal, and a repository with no cycle rule
 //! should not pay for one.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::{facts::FileFacts, path::RepoRelPath};
 
@@ -93,26 +93,38 @@ impl FileEdges {
 /// people actually create and small enough that the answer stays a sentence.
 pub const MAX_DEPTH: usize = 12;
 
+/// Every file that can get to one of a named set of targets, shared between
+/// the threads that ask.
+type Reaching = Arc<HashSet<RepoRelPath>>;
+
 /// Who imports whom, as resolved paths.
 #[derive(Debug, Default)]
 pub struct ImportGraph {
     /// Forward edges only. The reverse index `resolve.rs` declined to build is
     /// still not here: nothing asks "who imports this?", and an index with no
     /// reader is the thing that note refuses.
-    edges: BTreeMap<RepoRelPath, Vec<Edge>>,
+    ///
+    /// Hashed rather than ordered: nothing walks this map in order, and every
+    /// question asks it once per step of a search. An ordered map compares
+    /// paths component by component on each of those, which on a large
+    /// repository was most of a run.
+    edges: HashMap<RepoRelPath, Vec<Edge>>,
     /// Which loop-bearing component each file sits in, counting type
     /// imports. Worked out once, the first time a cycle is asked about. See
     /// [`ImportGraph::cycle_through`].
-    with_types: OnceLock<BTreeMap<RepoRelPath, usize>>,
+    with_types: OnceLock<HashMap<RepoRelPath, usize>>,
     /// The same, with type imports left out.
-    without_types: OnceLock<BTreeMap<RepoRelPath, usize>>,
+    without_types: OnceLock<HashMap<RepoRelPath, usize>>,
+    /// For each named target set and setting of `include_type_only`, every
+    /// file that can get to one of the targets. See [`ImportGraph::reaches`].
+    reaching: Mutex<HashMap<(String, bool), Reaching>>,
 }
 
 impl ImportGraph {
     /// Builds the graph from the edges of every file the run resolved.
     #[must_use]
     pub fn of(files: impl Iterator<Item = FileEdges>) -> Self {
-        let mut edges: BTreeMap<RepoRelPath, Vec<Edge>> = BTreeMap::new();
+        let mut edges: HashMap<RepoRelPath, Vec<Edge>> = HashMap::new();
 
         for file in files {
             for edge in file.to {
@@ -131,6 +143,7 @@ impl ImportGraph {
             edges,
             with_types: OnceLock::new(),
             without_types: OnceLock::new(),
+            reaching: Mutex::new(HashMap::new()),
         }
     }
 
@@ -190,17 +203,33 @@ impl ImportGraph {
     ///
     /// `include_type_only` is the caller's, for the same reason it is on
     /// [`cycle_through`](Self::cycle_through).
+    ///
+    /// `name` names the target set, and the same name must always mean the
+    /// same `target` for the life of this graph: the files that can get to a
+    /// target are worked out once per name, by walking back from every target
+    /// at once, and every later question with that name is answered from
+    /// them. A file that cannot get to any target answers at once, and the
+    /// search from one that can never enters a branch that leads nowhere.
+    /// Neither changes the answer: a pruned branch could not have reached a
+    /// target, and the branches left are walked in the order they always
+    /// were, which matters here because a direct import found first is not
+    /// reach. A rule's id is the name `import-boundary` uses.
     #[must_use]
     pub fn reaches(
         &self,
+        name: &str,
         from: &RepoRelPath,
         target: &dyn Fn(&RepoRelPath) -> bool,
         include_type_only: bool,
     ) -> Option<Vec<RepoRelPath>> {
+        let able = self.able_to_reach(name, target, include_type_only);
+        if !able.contains(from) {
+            return None;
+        }
         let chain = self.shortest(
             from,
             &|reached| target(reached),
-            &|_| true,
+            &|next| able.contains(next),
             include_type_only,
         )?;
         if chain.len() < 2 {
@@ -220,7 +249,7 @@ impl ImportGraph {
     /// the stack, and O(files + edges) once. Components of one file are left
     /// out: self-imports are dropped when the graph is built, so a lone file
     /// is on no loop.
-    fn components(&self, include_type_only: bool) -> &BTreeMap<RepoRelPath, usize> {
+    fn components(&self, include_type_only: bool) -> &HashMap<RepoRelPath, usize> {
         let slot = if include_type_only {
             &self.with_types
         } else {
@@ -229,14 +258,14 @@ impl ImportGraph {
         slot.get_or_init(|| self.strongly_connected(include_type_only))
     }
 
-    fn strongly_connected(&self, include_type_only: bool) -> BTreeMap<RepoRelPath, usize> {
+    fn strongly_connected(&self, include_type_only: bool) -> HashMap<RepoRelPath, usize> {
         let followed = |edge: &Edge| include_type_only || !edge.type_only;
 
-        let mut index: BTreeMap<&RepoRelPath, usize> = BTreeMap::new();
-        let mut low: BTreeMap<&RepoRelPath, usize> = BTreeMap::new();
-        let mut on_stack: BTreeSet<&RepoRelPath> = BTreeSet::new();
+        let mut index: HashMap<&RepoRelPath, usize> = HashMap::new();
+        let mut low: HashMap<&RepoRelPath, usize> = HashMap::new();
+        let mut on_stack: HashSet<&RepoRelPath> = HashSet::new();
         let mut stack: Vec<&RepoRelPath> = Vec::new();
-        let mut found: BTreeMap<RepoRelPath, usize> = BTreeMap::new();
+        let mut found: HashMap<RepoRelPath, usize> = HashMap::new();
         let mut next_index = 0;
         let mut next_component = 0;
 
@@ -306,6 +335,60 @@ impl ImportGraph {
         found
     }
 
+    /// Every file that can get to a file `target` accepts, the targets
+    /// included, under the name the caller gave the target set.
+    ///
+    /// Worked out once per name and flag by walking every edge backwards from
+    /// every target at once: O(files + edges), where asking each file in turn
+    /// was a whole-graph search per file.
+    pub(crate) fn able_to_reach(
+        &self,
+        name: &str,
+        target: &dyn Fn(&RepoRelPath) -> bool,
+        include_type_only: bool,
+    ) -> Reaching {
+        let key = (name.to_owned(), include_type_only);
+        // A poisoned lock only means another thread panicked mid-insert; the
+        // map is still a map, and the set is recomputed if it is missing.
+        let mut known = self
+            .reaching
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(set) = known.get(&key) {
+            return Arc::clone(set);
+        }
+
+        let mut backwards: HashMap<&RepoRelPath, Vec<&RepoRelPath>> = HashMap::new();
+        let mut files: HashSet<&RepoRelPath> = HashSet::new();
+        for (from, edges) in &self.edges {
+            files.insert(from);
+            for edge in edges {
+                files.insert(&edge.to);
+                if include_type_only || !edge.type_only {
+                    backwards.entry(&edge.to).or_default().push(from);
+                }
+            }
+        }
+
+        let mut reached: HashSet<RepoRelPath> = HashSet::new();
+        let mut queue: std::collections::VecDeque<&RepoRelPath> =
+            files.into_iter().filter(|file| target(file)).collect();
+        for file in &queue {
+            reached.insert((*file).clone());
+        }
+        while let Some(here) = queue.pop_front() {
+            for before in backwards.get(here).into_iter().flatten() {
+                if reached.insert((*before).clone()) {
+                    queue.push_back(before);
+                }
+            }
+        }
+
+        let set = Arc::new(reached);
+        known.insert(key, Arc::clone(&set));
+        set
+    }
+
     /// Breadth-first search, returning the chain of steps taken.
     ///
     /// The start is never reported as reached on step zero, which is what lets
@@ -319,7 +402,7 @@ impl ImportGraph {
         within: &dyn Fn(&RepoRelPath) -> bool,
         include_type_only: bool,
     ) -> Option<Vec<RepoRelPath>> {
-        let mut seen: BTreeSet<&RepoRelPath> = BTreeSet::new();
+        let mut seen: HashSet<&RepoRelPath> = HashSet::new();
         let mut queue: std::collections::VecDeque<Vec<&RepoRelPath>> =
             std::collections::VecDeque::new();
 
@@ -444,6 +527,7 @@ mod tests {
 
         assert_eq!(
             names(graph.reaches(
+                "db",
                 &path("apps/api.ts"),
                 &|p| p.as_str() == "packages/db.ts",
                 true
@@ -461,6 +545,7 @@ mod tests {
         assert!(
             graph
                 .reaches(
+                    "db",
                     &path("apps/api.ts"),
                     &|p| p.as_str() == "packages/db.ts",
                     true
@@ -488,7 +573,7 @@ mod tests {
 
         assert!(
             graph
-                .reaches(&path("f0.ts"), &|p| p.as_str() == far, true)
+                .reaches("far", &path("f0.ts"), &|p| p.as_str() == far, true)
                 .is_none()
         );
     }
@@ -638,6 +723,90 @@ mod tests {
                 chain.insert(0, from.clone());
                 chain
             })
+    }
+
+    /// `reaches` as it was before it pruned, kept as the oracle.
+    fn reaches_unpruned(
+        graph: &ImportGraph,
+        from: &RepoRelPath,
+        target: &dyn Fn(&RepoRelPath) -> bool,
+        types: bool,
+    ) -> Option<Vec<RepoRelPath>> {
+        let chain = graph.shortest(from, &|reached| target(reached), &|_| true, types)?;
+        if chain.len() < 2 {
+            return None;
+        }
+        Some(std::iter::once(from.clone()).chain(chain).collect())
+    }
+
+    /// Pruning `reaches` to the files that can get to a target changes the
+    /// cost and nothing else -- including the rule that a direct import is
+    /// not reach, which makes the answer depend on what is found *first*.
+    /// Hundreds of generated graphs, a different target set for each, every
+    /// file asked, both settings of the flag.
+    #[test]
+    fn pruning_reach_to_files_that_can_get_there_reports_what_the_whole_search_did() {
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut random = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+
+        for round in 0..300 {
+            let files = 3 + random(14);
+            let name = |n: u64| path(&format!("f{n}.ts"));
+            let graph = ImportGraph::of((0..files).map(|from| {
+                FileEdges {
+                    from: name(from),
+                    to: (0..random(4))
+                        .map(|_| Edge {
+                            to: name(random(files)),
+                            type_only: random(4) == 0,
+                        })
+                        .collect(),
+                }
+            }));
+            let targets: Vec<RepoRelPath> =
+                (0..files).filter(|_| random(5) == 0).map(name).collect();
+            let target = |p: &RepoRelPath| targets.contains(p);
+
+            for file in 0..files {
+                for types in [true, false] {
+                    assert_eq!(
+                        graph.reaches(&format!("round-{round}"), &name(file), &target, types),
+                        reaches_unpruned(&graph, &name(file), &target, types),
+                        "round {round}, f{file}.ts, include_type_only = {types}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The set of files that can get to a target is worked out once per name
+    /// and flag, and a second name is a second set: one rule's targets never
+    /// answer for another's.
+    #[test]
+    fn each_named_target_set_is_its_own() {
+        let graph = graph(&[
+            ("a.ts", &["b.ts"]),
+            ("b.ts", &["c.ts"]),
+            ("x.ts", &["y.ts"]),
+            ("y.ts", &["z.ts"]),
+        ]);
+
+        let is_c = |p: &RepoRelPath| p.as_str() == "c.ts";
+        let to_c = graph.reaches("to-c", &path("a.ts"), &is_c, true);
+        let to_z = graph.reaches("to-z", &path("x.ts"), &|p| p.as_str() == "z.ts", true);
+        assert_eq!(names(to_c), ["a.ts", "b.ts", "c.ts"]);
+        assert_eq!(names(to_z), ["x.ts", "y.ts", "z.ts"]);
+
+        // Asked again by the same name: the set already worked out answers.
+        let able = graph.able_to_reach("to-c", &is_c, true);
+        let mut members: Vec<&str> = able.iter().map(RepoRelPath::as_str).collect();
+        members.sort_unstable();
+        assert_eq!(members, ["a.ts", "b.ts", "c.ts"]);
     }
 
     /// Pruning to a file's component changes the cost and nothing else.

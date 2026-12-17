@@ -280,6 +280,29 @@ fn looked_at(needed: FactsNeeded, at: Available) -> bool {
 ///
 /// A configuration whose rules are all structural never reads a byte, cache or
 /// no cache.
+#[must_use]
+pub fn check(run: Run<'_>) -> Report {
+    check_on(run, threads())
+}
+
+/// How many threads read and resolve files: one per core, and never fewer
+/// than eight.
+///
+/// The floor is for the case this pass exists for. On a tree served over a
+/// network filesystem -- a VM's virtiofs mount of the host's checkout -- each
+/// read and each probe the resolver makes is a round trip, and a thread
+/// waiting on one is using no core. Measured on a two-core VM over a
+/// 10 700-file monorepo: 3.5 s on two threads, 2.1 s on eight, and the same
+/// 0.56 s either way on a local disk, where the wait is not there to hide.
+fn threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .max(8)
+}
+
+/// [`check`], with the number of threads that read, parse and resolve files
+/// given rather than taken from the machine. The tests that prove the answer
+/// does not depend on it are why this exists.
 #[allow(
     clippy::too_many_lines,
     reason = "the run loop is one sequence: walk, offer directories, read what \
@@ -289,7 +312,7 @@ fn looked_at(needed: FactsNeeded, at: Available) -> bool {
               which fails to produce facts also files a reason"
 )]
 #[must_use]
-pub fn check(run: Run<'_>) -> Report {
+pub(crate) fn check_on(run: Run<'_>, threads: usize) -> Report {
     let Run {
         root,
         config,
@@ -347,6 +370,56 @@ pub fn check(run: Run<'_>) -> Report {
         || engines.iter().any(|engine| engine.needs_resolution()))
     .then(|| archwarden_resolver::imports::ImportResolver::new(root));
 
+    // Which import-narrowed rules could be about a directory. Asked in both
+    // passes below, so it is written once.
+    let narrowing_for = |path: &RepoRelPath| -> Vec<usize> {
+        rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| rule.imports.is_some() && rule.scope.matches_dir(path.as_path()))
+            .map(|(index, _)| index)
+            .collect()
+    };
+
+    // Reading, parsing and resolving a file are the run's I/O, and each
+    // file's are independent of every other's. So they are done first, on
+    // every core, for exactly the files the loop below will ask about -- the
+    // question is asked by the same function in both places -- and the loop
+    // then consumes the answers in the order it always walked the files.
+    // Nothing a report says depends on which thread read what. On a tree
+    // served over a network filesystem the wait per file is most of the cost,
+    // and this is what hides it.
+    let mut prepared = {
+        let mut jobs: Vec<(RepoRelPath, bool)> = Vec::new();
+        for (path, directory) in tree.directories() {
+            let narrowing_here = narrowing_for(path);
+            for file in &directory.files {
+                let wanted_by: Vec<_> = engines
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, engine)| engine.applies_to(&file.path))
+                    .collect();
+                let reads_code = reads_as_code(&file.name, file.class, config.languages());
+                // `wants` reads nothing that is not code, so the run-wide
+                // questions are passed as they stand.
+                let asked = wants(
+                    &Asked {
+                        feeds_graph: building_graph,
+                        feeds_repository: asking_repository,
+                        narrowed_here: !narrowing_here.is_empty(),
+                        wanted_by: &wanted_by,
+                        rules: &rules,
+                    },
+                    reads_code,
+                );
+                if asked.facts {
+                    jobs.push((file.path.clone(), asked.resolution));
+                }
+            }
+        }
+        prepare_all(root, &jobs, cache.as_deref(), resolver.as_ref(), threads)
+    };
+
     for (path, directory) in tree.directories() {
         let file_names = directory.file_names();
         files_scanned += file_names.len();
@@ -365,12 +438,7 @@ pub fn check(run: Run<'_>) -> Report {
         // in a file's `wanted_by` and its files would never be read. This is
         // how they get read: the rule's own scope says which directories it is
         // about, and the files inside decide the rest.
-        let narrowing_here: Vec<usize> = rules
-            .iter()
-            .enumerate()
-            .filter(|(_, rule)| rule.imports.is_some() && rule.scope.matches_dir(path.as_path()))
-            .map(|(index, _)| index)
-            .collect();
+        let narrowing_here: Vec<usize> = narrowing_for(path);
 
         // Cloned at most once per directory, and only when a graph rule
         // actually holds a file in it.
@@ -432,17 +500,38 @@ pub fn check(run: Run<'_>) -> Report {
                 None
             };
 
-            let mut facts = if reads_as_code(&file.name, file.class, config.languages())
-                && (feeds_graph
-                    || feeds_repository
-                    || !narrowing_here.is_empty()
-                    || wanted_by.iter().any(|(index, engine)| {
-                        engine.needs_facts() == FactsNeeded::Code
-                                // A rule narrowed by imports has to read the
-                                // file to find out whether it is about it.
-                                || rules.get(*index).is_some_and(|rule| rule.imports.is_some())
-                    })) {
-                match facts_for(root, &file.path, cache.as_deref_mut()) {
+            let reads_code = reads_as_code(&file.name, file.class, config.languages());
+            let asked = wants(
+                &Asked {
+                    feeds_graph,
+                    feeds_repository,
+                    narrowed_here: !narrowing_here.is_empty(),
+                    wanted_by: &wanted_by,
+                    rules: &rules,
+                },
+                reads_code,
+            );
+
+            // Prepared above for exactly this question. A file the parallel
+            // pass did not hand back -- a thread that died -- is read here,
+            // the way every file was before: slower, never wrong.
+            let mut resolved_imports = None;
+            let facts = if asked.facts {
+                let ready = prepared.remove(&file.path).unwrap_or_else(|| {
+                    prepare(
+                        root,
+                        &file.path,
+                        cache.as_deref(),
+                        resolver.as_ref().filter(|_| asked.resolution),
+                    )
+                });
+                // Stored unresolved and in walk order, as `facts_for` always
+                // stored them: what the cache holds is the parser's output.
+                if let (Some(cache), Some(fresh)) = (cache.as_deref_mut(), ready.fresh.as_ref()) {
+                    cache.put_facts(fresh.content_hash, fresh);
+                }
+                resolved_imports = ready.outcomes;
+                match ready.read {
                     Ok((facts, Source::Cache)) => {
                         facts_reused += 1;
                         Some(facts)
@@ -477,15 +566,11 @@ pub fn check(run: Run<'_>) -> Report {
             // unresolved import is not an edge, so a file whose imports were
             // never placed is a hole in the graph rather than a file the rule
             // was not about.
-            if let (Some(resolver), Some(facts)) = (resolver.as_ref(), facts.as_mut())
-                && (feeds_graph
-                    || !narrowing_here.is_empty()
-                    || wanted_by.iter().any(|(index, engine)| {
-                        engine.needs_resolution()
-                            || rules.get(*index).is_some_and(|rule| rule.imports.is_some())
-                    }))
-            {
-                imports.absorb(crate::resolve::resolve_imports(resolver, facts));
+            //
+            // Done in the parallel pass, on the same terms; absorbed here so
+            // the unresolved imports are listed in walk order.
+            if let Some(outcomes) = resolved_imports {
+                imports.absorb(outcomes);
             }
 
             if let Some(facts) = facts.as_ref()
@@ -799,6 +884,152 @@ pub fn check(run: Run<'_>) -> Report {
     }
 }
 
+/// What the run loop asks about one file, gathered so the two passes that
+/// ask it cannot drift apart.
+struct Asked<'a> {
+    /// A graph is being built and this file's imports are edges in it.
+    feeds_graph: bool,
+    /// A whole-repository rule will read this file.
+    feeds_repository: bool,
+    /// An import-narrowed rule is about this file's directory.
+    narrowed_here: bool,
+    /// The rules that apply to the file, paired with their position.
+    #[allow(
+        clippy::borrowed_box,
+        reason = "this is the loop's own `wanted_by`, borrowed as it stands; \
+                  rebuilding it as `&dyn` would allocate once per file to \
+                  satisfy a lint"
+    )]
+    wanted_by: &'a [(usize, &'a Box<dyn archwarden_core::traits::RuleEngine>)],
+    /// Every rule, by position.
+    rules: &'a [&'a archwarden_core::compiled::CompiledRule],
+}
+
+/// What a file's facts are wanted for.
+struct Wanted {
+    /// Read them at all.
+    facts: bool,
+    /// Resolve their imports.
+    resolution: bool,
+}
+
+/// Whether a file is read, and whether its imports are resolved. Only source
+/// this run reads as code is read.
+///
+/// After the cache, never before, for resolution: what is stored is the
+/// parser's output, keyed by content alone, and resolution depends on files
+/// no content hash covers -- `tsconfig`, lockfiles. It is asked of the rules
+/// that apply to *this* file, not of the run: a global "some rule needs
+/// resolution" made a `naming` rule over `apps/**` pay for resolving all of it.
+/// `feeds_graph` overrides the per-file question, for the read and for the
+/// resolution, because an unresolved import is not an edge.
+fn wants(asked: &Asked<'_>, reads_code: bool) -> Wanted {
+    let narrowed = |index: &usize| {
+        asked
+            .rules
+            .get(*index)
+            .is_some_and(|rule| rule.imports.is_some())
+    };
+    let facts = reads_code
+        && (asked.feeds_graph
+            || asked.feeds_repository
+            || asked.narrowed_here
+            || asked.wanted_by.iter().any(|(index, engine)| {
+                // A rule narrowed by imports has to read the file to find out
+                // whether it is about it.
+                engine.needs_facts() == FactsNeeded::Code || narrowed(index)
+            }));
+    let resolution = asked.feeds_graph
+        || asked.narrowed_here
+        || asked
+            .wanted_by
+            .iter()
+            .any(|(index, engine)| engine.needs_resolution() || narrowed(index));
+    Wanted { facts, resolution }
+}
+
+/// One file read, and resolved when that was asked: the parallel pass's
+/// whole output for it.
+struct Prepared {
+    /// The facts, or why there are none.
+    read: Result<(FileFacts, Source), String>,
+    /// The facts as parsed, before resolution, when this run parsed them and
+    /// a cache will store them.
+    fresh: Option<FileFacts>,
+    /// What resolving the imports found, when they were resolved.
+    outcomes: Option<crate::resolve::Outcomes>,
+}
+
+/// Reads one file through the cache, parses it on a miss, and resolves its
+/// imports when given a resolver. Writes nothing: the cache is filled from
+/// [`Prepared::fresh`] by the one thread that owns it.
+fn prepare(
+    root: &Utf8Path,
+    path: &RepoRelPath,
+    cache: Option<&Cache>,
+    resolver: Option<&archwarden_resolver::imports::ImportResolver>,
+) -> Prepared {
+    let mut read = read_facts(root, path, cache);
+    let fresh = match (&read, cache) {
+        (Ok((facts, Source::Parsed)), Some(_)) => Some(facts.clone()),
+        _ => None,
+    };
+    let outcomes = match (resolver, read.as_mut()) {
+        (Some(resolver), Ok((facts, _))) => Some(crate::resolve::resolve_imports(resolver, facts)),
+        _ => None,
+    };
+    Prepared {
+        read,
+        fresh,
+        outcomes,
+    }
+}
+
+/// [`prepare`] for every job, on up to `threads` threads.
+///
+/// Threads take the next unclaimed file rather than a fixed share, because a
+/// large file or a slow read should not leave the others idle. A thread that
+/// panics loses only its own files: the run reads those again itself.
+fn prepare_all(
+    root: &Utf8Path,
+    jobs: &[(RepoRelPath, bool)],
+    cache: Option<&Cache>,
+    resolver: Option<&archwarden_resolver::imports::ImportResolver>,
+    threads: usize,
+) -> std::collections::HashMap<RepoRelPath, Prepared> {
+    let one = |(path, resolve): &(RepoRelPath, bool)| {
+        (
+            path.clone(),
+            prepare(root, path, cache, resolver.filter(|_| *resolve)),
+        )
+    };
+
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut prepared = std::collections::HashMap::new();
+    std::thread::scope(|scope| {
+        // Never more threads than files, and at least one when there are any.
+        let workers: Vec<_> = (0..threads.clamp(1, jobs.len().max(1)))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    while let Some(job) =
+                        jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        done.push(one(job));
+                    }
+                    done
+                })
+            })
+            .collect();
+        for worker in workers {
+            if let Ok(done) = worker.join() {
+                prepared.extend(done);
+            }
+        }
+    });
+    prepared
+}
+
 /// Where a file's facts came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Source {
@@ -814,10 +1045,10 @@ enum Source {
 /// so what the cache saves is the *parse*, which is the expensive half. Not
 /// reading at all would need a stat-based pre-filter, which trades correctness
 /// for speed in a way a gate should not.
-fn facts_for(
+fn read_facts(
     root: &Utf8Path,
     path: &RepoRelPath,
-    cache: Option<&mut Cache>,
+    cache: Option<&Cache>,
 ) -> Result<(FileFacts, Source), String> {
     let source =
         std::fs::read_to_string(root.join(path.as_path())).map_err(|error| error.to_string())?;
@@ -830,12 +1061,10 @@ fn facts_for(
         if let Some(facts) = cache.facts(content, path) {
             return Ok((facts, Source::Cache));
         }
-
-        let facts = parse(path, &source, content)?;
-        cache.put_facts(content, &facts);
-        return Ok((facts, Source::Parsed));
     }
 
+    // Not stored here: this runs on many threads, and the cache is written by
+    // the one that owns it, from `Prepared::fresh`.
     Ok((parse(path, &source, content)?, Source::Parsed))
 }
 
@@ -1325,6 +1554,130 @@ mod tests {
         });
         drop(guard);
         report
+    }
+
+    /// A repository with something for every stage the parallel pass does:
+    /// files that parse and one that does not, imports that land in the
+    /// repository, outside it and nowhere, a boundary crossed, loops, and a
+    /// naming rule. Big enough that eight threads interleave.
+    fn busy_repository() -> Vec<(String, String)> {
+        let mut entries = Vec::new();
+        for module in 0..12 {
+            for file in 0..15 {
+                let next = (file + 1) % 15;
+                let other = (module + 1) % 12;
+                entries.push((
+                    format!("src/m{module}/f{file}.use-case.ts"),
+                    format!(
+                        "import {{ x }} from './f{next}.use-case';\n\
+                         import {{ y }} from '../m{other}/f{file}.use-case';\n\
+                         import z from 'some-package';\n\
+                         import w from './nowhere';\n\
+                         export const F{file} = () => x + y + z + w;\n"
+                    ),
+                ));
+            }
+        }
+        entries.push((
+            "src/m0/broken.use-case.ts".to_owned(),
+            "export const = ;".to_owned(),
+        ));
+        entries.push((
+            "src/legacy/old.ts".to_owned(),
+            "import a from '../m0/f0.use-case';\n".to_owned(),
+        ));
+        entries
+    }
+
+    fn busy_config() -> CompiledConfig {
+        config(vec![
+            rule("usecase-name", None, &["src/*"], naming()),
+            rule(
+                "m0-is-a-leaf",
+                None,
+                &["src/m0"],
+                boundary(&["src/m1/**"], &[], &[]),
+            ),
+            rule(
+                "no-cycles",
+                None,
+                &["src/**"],
+                CompiledRuleKind::ImportCycle {
+                    include_type_only: true,
+                },
+            ),
+        ])
+    }
+
+    /// The floor that hides a network filesystem's wait. Nothing a report
+    /// says depends on it, which is why it is asserted here and not inferred
+    /// from one.
+    #[test]
+    fn files_are_read_on_at_least_eight_threads() {
+        assert!(threads() >= 8, "{}", threads());
+        assert!(
+            threads()
+                >= std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+        );
+    }
+
+    /// Reading, parsing and resolving files on several threads changes when
+    /// the work happens and nothing it produces. Findings, their order, every
+    /// counter and every unresolved import come out exactly as they did on
+    /// one thread -- with no cache, with a cold one and with a warm one.
+    #[test]
+    fn a_run_on_many_threads_reports_exactly_what_one_thread_does() {
+        let owned = busy_repository();
+        let entries: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+        let (guard, root) = tree_at(&entries);
+        let config = busy_config();
+        let tree = crate::walk::walk(&root, &config).expect("walks");
+
+        let on = |threads: usize, cache: Option<&mut Cache>| {
+            check_on(
+                Run {
+                    root: &root,
+                    config: &config,
+                    tree: &tree,
+                    cache,
+                    as_of: archwarden_core::date::Date::EPOCH,
+                },
+                threads,
+            )
+        };
+
+        let alone = on(1, None);
+        assert!(!alone.findings.is_empty(), "the fixture finds something");
+        assert!(alone.files_parsed > 150, "{}", alone.files_parsed);
+        assert_eq!(on(8, None), alone, "no cache");
+
+        for threads in [1, 8] {
+            let path = root.join(format!(".cache-{threads}/db.redb"));
+            let cold = {
+                let mut cache = Cache::open(&path).expect("opens");
+                let report = on(threads, Some(&mut cache));
+                cache.flush().expect("flushes");
+                report
+            };
+            let mut cache = Cache::open(&path).expect("reopens");
+            let warm = on(threads, Some(&mut cache));
+
+            assert_eq!(cold.findings, alone.findings, "{threads} threads, cold");
+            assert_eq!(
+                cold.files_parsed, alone.files_parsed,
+                "{threads} threads, cold"
+            );
+            assert_eq!(warm.findings, alone.findings, "{threads} threads, warm");
+            assert_eq!(warm.files_parsed, 0, "{threads} threads, warm");
+            assert_eq!(
+                warm.facts_reused, alone.files_parsed,
+                "{threads} threads, warm"
+            );
+        }
+        drop(guard);
     }
 
     fn offenders(report: &Report) -> Vec<&str> {
