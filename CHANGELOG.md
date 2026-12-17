@@ -17,6 +17,8 @@ saying so.
 
 ## [Unreleased]
 
+## [0.38.0] — 2026-12-17
+
 **This changes what an existing, unchanged config reports**, on any repository
 with `CommonJS` in it. A `.cjs` file — or a `.js` file that uses `require` and
 `module.exports` — used to parse cleanly and come out as a file that imports
@@ -3308,7 +3310,8 @@ the second towards reporting less.
 
 ---
 
-[Unreleased]: https://github.com/HenriqueArtur/archwarden/compare/v0.37.0...HEAD
+[Unreleased]: https://github.com/HenriqueArtur/archwarden/compare/v0.38.0...HEAD
+[0.38.0]: https://github.com/HenriqueArtur/archwarden/compare/v0.37.0...v0.38.0
 [0.37.0]: https://github.com/HenriqueArtur/archwarden/compare/v0.36.0...v0.37.0
 [0.36.0]: https://github.com/HenriqueArtur/archwarden/compare/v0.35.0...v0.36.0
 [0.35.0]: https://github.com/HenriqueArtur/archwarden/compare/v0.34.0...v0.35.0
