@@ -17,6 +17,22 @@ saying so.
 
 ## [Unreleased]
 
+### Changed
+
+- **`check` reads, parses and resolves files on several threads**, one per
+  core and never fewer than eight, then evaluates them in the order it always
+  did. Reports are byte-for-byte the same; only the time moves. The floor is
+  for trees served over a network filesystem, such as a VM's mount of the
+  host's checkout, where most of a file's cost is waiting.
+- **`forbid_reaching` is searched for the way `import-cycle` now is.** The
+  files that can get to a forbidden target are worked out once per rule, and
+  a file that cannot answers at once. The graph's internal maps are hashed
+  rather than ordered: comparing paths component by component on every step
+  of a search was most of the remaining time.
+- Together, on a 10 700-file monorepo with a warm cache: `check` went from
+  2.9 s to 0.56 s on a local disk, and from 7.5 s to 2.1 s on a two-core VM
+  over virtiofs.
+
 ## [0.38.0] — 2026-12-17
 
 **This changes what an existing, unchanged config reports**, on any repository

@@ -250,11 +250,17 @@ taken. Tracked in the issues.
 
 ## Concurrency
 
-- File walk: parallel via `ignore::WalkBuilder`. Note that `ignore` runs its
-  own thread pool (crossbeam channels over std threads), *not* rayon. The walk
-  pool and the rayon pool are separate and must be sized together, or they
-  oversubscribe the machine.
-- Parsing and fact extraction: parallel via `rayon`, one task per file.
+- File walk: sequential, via `ignore::WalkBuilder`. It lists directories and
+  reads no file, and on the largest repository measured it is a tenth of a
+  second.
+- Reading, parsing and resolving: parallel, on scoped std threads, one file
+  per task and no new dependency. The run first decides which files it will
+  read and resolve -- with the same function the loop below asks -- then
+  hands that list to the threads, which take the next unclaimed file until
+  none is left. One thread per core, never fewer than eight: on a tree served
+  over a network filesystem each read and each resolver probe is a round
+  trip, and a waiting thread uses no core. The cache is read from every
+  thread and written by one.
 - Rule engines run against the fact set. Almost all of them are file-local and
   trivially parallel — including import boundaries and call obligations, which
   need their own file's imports *resolved* but nothing from any other file.
@@ -264,10 +270,10 @@ taken. Tracked in the issues.
   `ImportGraph` when the walk is done, and asks them then. A configuration
   carrying one also suspends the per-file gating below — see decision 21 for
   what that costs.
-- The pipeline is a `par_iter().map().collect()` over the file list: each
-  stage takes owned inputs and returns owned outputs, so no stage needs
-  shared mutable state. Cache writes are collected and batch-flushed once at
-  the end of the run.
+- Everything after that is the original sequential loop, consuming the
+  prepared files in walk order, so findings, counters and the list of
+  unresolved imports come out the same on one thread as on many. Cache writes
+  are queued in that order and batch-flushed once at the end of the run.
 
 ## Config loading
 

@@ -503,6 +503,7 @@ mod tests {
             ctx.graph
                 .expect("the rule asked for it")
                 .reaches(
+                    "b",
                     &facts.path,
                     &|p| p.as_str() == "packages/app/src/b.ts",
                     true

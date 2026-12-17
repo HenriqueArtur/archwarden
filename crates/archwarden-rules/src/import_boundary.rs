@@ -308,7 +308,10 @@ impl ImportBoundaryEngine {
         if self.forbid_reaching.is_empty() {
             return None;
         }
+        // Named by the rule: its targets are the same for every file it asks
+        // about, so the files that can get to one are worked out once.
         let chain = ctx.graph?.reaches(
+            self.id.as_str(),
             ctx.path,
             &|reached| {
                 self.forbid_reaching.is_match(reached.as_path())

@@ -1386,6 +1386,13 @@ file in none is on no loop and costs nothing, and the search from a file that
 is on one never leaves its component. The same run takes 2.6 seconds, and
 reports the same 82 loops with the same chains.
 
+`forbid_reaching` had the same shape, and since 0.39 the same remedy. The
+files that can get to a forbidden target are worked out once per rule, by
+walking back from every target at once. A file that cannot get to one answers
+at once, and the search from one that can never enters a branch leading
+nowhere. With the files themselves read and resolved on several threads, that
+monorepo's warm `check` is 0.56 seconds on a local disk.
+
 The run stops being proportional to the scope and becomes proportional to the
 repository. Holding the edges is the small part — about 5 MB for 30 000 of them
 — and the resolution pass is the rest.
