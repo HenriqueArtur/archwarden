@@ -449,7 +449,10 @@ reports nothing, and a rule reaching no file is `config doctor`'s
 `scope-matches-nothing` rather than this command's business.
 
 **Case transformers available in templates**: `pascal`, `camel`, `kebab`,
-`snake`, `upper`, `lower`, `raw`.
+`snake`, `upper`, `lower`, `raw`, `constant`. `upper` changes case and leaves
+separators where they are, so `create-client` becomes `CREATE-CLIENT`;
+`constant` reshapes the words, so it becomes `CREATE_CLIENT`. They do not
+compose — decision 42.
 
 ### When the directory is part of the name
 

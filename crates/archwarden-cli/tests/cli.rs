@@ -654,6 +654,56 @@ fn a_naming_rule_reads_what_a_commonjs_file_exports() {
         .stdout(contains("src/jobs/good.js").not());
 }
 
+/// Issue #185, the rule that was wanted: `<kebab>.table.ts` exporting
+/// `<SCREAMING_SNAKE>_TABLE`, which `upper` alone spelled with hyphens and no
+/// composition could reach. And the composition itself is refused at the
+/// config, naming the transform it was reaching for rather than claiming
+/// `snake(t)` is a capture group nobody defined.
+#[test]
+fn a_naming_rule_can_ask_for_a_constant_named_after_the_file() {
+    let rule = |name: &str| {
+        format!(
+            r#"{{"version":0,"rules":[
+                {{"type":"naming","id":"tables-are-constants","level":"error",
+                 "roots":["src/tables"],
+                 "file_pattern":"^(?<t>[a-z0-9-]+)\\.table\\.ts$",
+                 "must_export":{{"kind":"any","name":"{name}"}}}}]}}"#
+        )
+    };
+    let dir = repo(&[
+        ("arch.config.json", &rule("{{constant(t)}}_TABLE")),
+        (
+            "src/tables/wallet-payout-allocation.table.ts",
+            "export const WALLET_PAYOUT_ALLOCATION_TABLE = {};\n",
+        ),
+        (
+            "src/tables/consumer-unit.table.ts",
+            "export const CONSUMER_UNIT = {};\n",
+        ),
+    ]);
+
+    archwarden()
+        .current_dir(dir.path())
+        .arg("check")
+        .assert()
+        .code(1)
+        .stdout(contains("CONSUMER_UNIT_TABLE"))
+        .stdout(contains("wallet-payout-allocation").not());
+
+    std::fs::write(
+        dir.path().join("arch.config.json"),
+        rule("{{upper(snake(t))}}_TABLE"),
+    )
+    .expect("write");
+    archwarden()
+        .current_dir(dir.path())
+        .arg("check")
+        .assert()
+        .code(2)
+        .stderr(contains("`constant(t)`"))
+        .stderr(contains("capture group").not());
+}
+
 /// The rule issue #13 says earns its keep, and it falls out of reading the
 /// fence: an Astro page has no named component export, but it does export
 /// `getStaticPaths`.

@@ -801,7 +801,10 @@ it moves from a typed array to `readdir` and `import()`. See `docs/RULES.md`.
 
 `{{pascal(name)}}` is a small templating helper: the named capture group
 `name` from `file_pattern` gets fed to a case transformer. Supported:
-`pascal`, `camel`, `kebab`, `snake`, `upper`, `lower`, `raw`.
+`pascal`, `camel`, `kebab`, `snake`, `upper`, `lower`, `raw`, and
+`constant` (`create-client` → `CREATE_CLIENT`). Transforms do not compose:
+`{{upper(snake(t))}}` is refused, and `constant` is the shape it was
+reaching for. Decision 42.
 
 When the convention spells the export from the directory as well as the
 filename — `Order/fetch-by-id.ts` exporting `OrderFetchByIdRepository` — add
