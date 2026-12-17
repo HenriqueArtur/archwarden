@@ -603,6 +603,90 @@ mod tests {
         );
     }
 
+    fn presence(require: &[&str], forbid: &[&str]) -> CompiledRuleKind {
+        CompiledRuleKind::Presence {
+            require: require.iter().map(|name| (*name).to_owned()).collect(),
+            require_any: Vec::new(),
+            forbid: forbid.iter().map(|name| (*name).to_owned()).collect(),
+        }
+    }
+
+    /// A `presence` rule that requires files is handed a directory with none.
+    #[test]
+    fn a_presence_rule_that_requires_is_probed_with_an_empty_directory() {
+        let verdict = verdict(
+            &["packages/a/package.json"],
+            vec![rule(
+                "has-manifest",
+                &["packages/*"],
+                presence(&["package.json"], &[]),
+            )],
+        );
+
+        assert!(matches!(verdict, Verdict::Fires { .. }), "{verdict:?}");
+    }
+
+    /// Issue #186. A `presence` rule that only forbids was probed by taking
+    /// away files it never required, stayed silent, and was reported as
+    /// enforcing nothing -- which fails `config doctor --strict` on a rule
+    /// `check` enforces. It is probed the other way round: a forbidden file,
+    /// planted.
+    ///
+    /// At the repository root, as the issue's was, which also printed the
+    /// directory as a blank between backticks.
+    #[test]
+    fn a_presence_rule_that_only_forbids_is_probed_with_a_forbidden_file() {
+        let verdict = verdict(
+            &["package.json"],
+            vec![rule(
+                "one-package-manager-only",
+                &["."],
+                presence(&[], &["package-lock.json", "yarn.lock"]),
+            )],
+        );
+
+        let Verdict::Fires { on } = &verdict else {
+            panic!("it refuses `yarn.lock` and should be probed with one: {verdict:?}");
+        };
+        assert!(on.contains("`package-lock.json`"), "{on}");
+        assert!(on.contains("in `.`"), "the root is spelled `.`: {on}");
+    }
+
+    /// `require_any` is the first half as much as `require` is.
+    #[test]
+    fn a_presence_rule_requiring_any_of_a_pattern_is_probed_with_an_empty_directory() {
+        let verdict = verdict(
+            &["packages/a/index.ts"],
+            vec![rule(
+                "has-an-entry",
+                &["packages/*"],
+                CompiledRuleKind::Presence {
+                    require: Vec::new(),
+                    require_any: vec![Pattern::compile(r"^index\.ts$").expect("valid")],
+                    forbid: Vec::new(),
+                },
+            )],
+        );
+
+        assert!(matches!(verdict, Verdict::Fires { .. }), "{verdict:?}");
+    }
+
+    /// A rule with both halves is verified if either one fires, as a
+    /// `structure` rule with both axes is.
+    #[test]
+    fn a_presence_rule_with_both_halves_is_probed_on_both() {
+        let verdict = verdict(
+            &["packages/a/package.json"],
+            vec![rule(
+                "pnpm-only",
+                &["packages/*"],
+                presence(&["package.json"], &["yarn.lock"]),
+            )],
+        );
+
+        assert!(matches!(verdict, Verdict::Fires { .. }), "{verdict:?}");
+    }
+
     /// A `structure` rule is handed a folder it does not allow.
     #[test]
     fn a_structure_rule_is_probed_with_a_folder_it_forbids() {
