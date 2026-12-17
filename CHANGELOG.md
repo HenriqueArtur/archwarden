@@ -48,6 +48,14 @@ findings that were always false will go away. The cache rebuilds itself once.
   did, and facts are keyed by content hash, so an unedited file would otherwise
   keep the empty ones.
 
+### Fixed
+
+- **`serde_json` 1.0.151 → 1.0.157**, for RUSTSEC-2026-0649, -0650 and -0659.
+  The one that reaches this binary is -0650: parsing a deeply nested value
+  could overflow the stack, and every workspace `package.json` is parsed into
+  a `Value`. `serde`, `serde_core`, `serde_derive` and `pin-project-lite` move
+  to the releases that replaced yanked ones.
+
 ## [0.37.0] — 2026-09-02
 
 **Two features narrower than the issues that asked for them, and two silences
