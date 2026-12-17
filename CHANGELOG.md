@@ -59,6 +59,14 @@ findings that were always false will go away. The cache rebuilds itself once.
 - **`check --file <directory>` is refused** with exit code 2 and a message
   naming `check --paths '<dir>/**'`, instead of reading the folder's name as a
   filename and reporting it.
+- **A decision document a formatter respaced is not out of date.** Biome
+  puts blank lines inside the frontmatter of `.archwarden/decisions/*.md`,
+  `config doctor` reported every document as `decision-document-out-of-date`,
+  and `archwarden decisions` took the lines back out for the next format run
+  to put back. Blank lines and spacing within a line are now ignored when
+  comparing, and a document that differs in nothing else is left as it is,
+  including on a run that writes others. A change in what it says is still
+  reported. Issue #188.
 - **`serde_json` 1.0.151 → 1.0.157**, for RUSTSEC-2026-0649, -0650 and -0659.
   The one that reaches this binary is -0650: parsing a deeply nested value
   could overflow the stack, and every workspace `package.json` is parsed into

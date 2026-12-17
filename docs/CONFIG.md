@@ -486,6 +486,12 @@ hand is how a `--write` overwrites the wrong ADR.
 as `decision-document-out-of-date`. Not a gate: a team adopting this
 incrementally should not get a red build because a file needs regenerating.
 
+**Falling behind means the words differ.** These files are committed, so the
+repository's formatter reaches them, and blank lines and the spacing within a
+line are its business: a document that differs from its rendering in nothing
+else is up to date, and `archwarden decisions` leaves it as the formatter left
+it. Issue #188.
+
 **`supersedes` is written on the new decision**, and the reverse is computed.
 The decision it names *is* superseded — its own `status` is not repeated, and
 writing `accepted` there is refused where the config compiles. A cycle, or a

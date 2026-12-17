@@ -2271,6 +2271,93 @@ fn a_decision_document_is_written_kept_and_reported_when_it_falls_behind() {
         .stdout(contains("archwarden decisions"));
 }
 
+/// Issue #188. A formatter -- Biome, here -- puts blank lines inside the
+/// frontmatter, `config doctor` called every document out of date, and
+/// `archwarden decisions` took the lines back out for the formatter to put
+/// back. A document that differs from its rendering only in blank lines and
+/// spacing is the same document: the doctor is silent and the file is left
+/// as the formatter left it. A change in what it *says* is still drift.
+#[test]
+fn a_document_a_formatter_respaced_is_not_out_of_date() {
+    let dir = repo(&[(
+        "arch.config.json",
+        r#"{"version":0,
+            "decisions":[{"id":"ADR-031","title":"the domain does not know about transport",
+                          "why":"it is published"}],
+            "rules":[]}"#,
+    )]);
+    archwarden()
+        .current_dir(dir.path())
+        .arg("decisions")
+        .assert()
+        .success();
+
+    let path = dir.path().join(".archwarden/decisions/ADR-031.md");
+    let written = std::fs::read_to_string(&path).expect("the document is there");
+    // What Biome did to it: a blank line after the opening `---` and after
+    // the comment, and trailing spaces for good measure.
+    let formatted = written
+        .replacen("---\n", "---\n\n", 1)
+        .replace("do not edit.\n", "do not edit.  \n\n");
+    assert_ne!(formatted, written, "the fixture changed the spacing");
+    std::fs::write(&path, &formatted).expect("write");
+
+    archwarden()
+        .current_dir(dir.path())
+        .args(["config", "doctor"])
+        .assert()
+        .code(0)
+        .stdout(contains("decision-document-out-of-date").not());
+    archwarden()
+        .current_dir(dir.path())
+        .arg("decisions")
+        .assert()
+        .success()
+        .stdout(contains("up to date"));
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("still there"),
+        formatted,
+        "the formatter's spacing is kept rather than fought over"
+    );
+
+    // Nor is it rewritten when a run has something else to write.
+    std::fs::write(
+        dir.path().join("arch.config.json"),
+        r#"{"version":0,
+            "decisions":[{"id":"ADR-031","title":"the domain does not know about transport",
+                          "why":"it is published"},
+                         {"id":"ADR-032","title":"a second wall"}],
+            "rules":[]}"#,
+    )
+    .expect("write");
+    archwarden()
+        .current_dir(dir.path())
+        .arg("decisions")
+        .assert()
+        .success()
+        .stdout(contains("wrote 1 document, updated 0"));
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("still there"),
+        formatted,
+        "only the new document is written"
+    );
+
+    // Words are not spacing.
+    std::fs::write(
+        dir.path().join("arch.config.json"),
+        r#"{"version":0,
+            "decisions":[{"id":"ADR-031","title":"a different title now"}],
+            "rules":[]}"#,
+    )
+    .expect("write");
+    archwarden()
+        .current_dir(dir.path())
+        .args(["config", "doctor"])
+        .assert()
+        .code(0)
+        .stdout(contains("decision-document-out-of-date"));
+}
+
 /// And `--dry-run` says what would change and writes nothing, the shape
 /// `baseline --dry-run` already has.
 #[test]
