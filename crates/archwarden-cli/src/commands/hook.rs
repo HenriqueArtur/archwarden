@@ -263,7 +263,11 @@ pub(crate) fn stopped(
         return allow(output);
     };
 
-    let Ok(changed) = crate::changed::changed_files(&merged.root, "HEAD") else {
+    // Files only, as git named them. The directories on the way are judged
+    // anyway -- the single-file check walks every one down to the file -- and
+    // handed one of them *as* a path, it read the folder's name as a filename.
+    // Issue #187.
+    let Ok(changed) = crate::changed::touched_files(&merged.root, "HEAD") else {
         // No git, a fresh repository with no commits, a detached state. None of
         // those is the user's problem at the end of a turn.
         return allow(output);

@@ -247,6 +247,20 @@ pub(crate) fn check_one(
         }
     };
 
+    // Refused, not judged. The single-file check reads the last component as a
+    // filename, so a directory the rules allow was reported for a name that
+    // matched no file pattern -- a finding the full `check` never gives.
+    // Issue #187. A path that does not exist yet is still a file to be: that
+    // is what a pre-write hook asks about.
+    if merged.root.join(path.as_str()).is_dir() {
+        let _ = writeln!(
+            output.err,
+            "`{path}` is a directory, and `check --file` checks one file. For \
+             the findings under it, run `check --paths '{path}/**'`."
+        );
+        return Exit::ConfigProblem;
+    }
+
     let mut single = archwarden_engine::single::check_file(&merged.root, &compiled, &path);
     // A pre-write hook that blocked an agent on debt the project already
     // accepted would be uninstalled by lunchtime.

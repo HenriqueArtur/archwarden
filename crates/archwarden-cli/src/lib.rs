@@ -1462,6 +1462,42 @@ mod tests {
         );
     }
 
+    /// Issue #187. Given a directory, `check --file` used to judge it as a
+    /// file: `packages/domain/src` is exactly the subfolder the rule allows,
+    /// and its *name* matched none of the patterns for files, so a tree the
+    /// full `check` calls clean got a finding. A directory is refused, as a
+    /// usage problem, and nothing is reported about it.
+    #[test]
+    fn check_file_refuses_a_directory() {
+        let (_guard, result) = run_in(
+            &[
+                (
+                    "arch.config.json",
+                    r#"{"version":0,"rules":[{"type":"structure",
+                        "id":"package-holds-code-under-src","level":"error",
+                        "roots":["packages/*"],"allowed_subfolders":["src"],
+                        "filename_patterns":["^package\\.json$"]}]}"#,
+                ),
+                ("packages/domain/package.json", "{}"),
+                ("packages/domain/src/index.ts", "export {};"),
+            ],
+            &["check", "--file", "packages/domain/src"],
+        );
+
+        assert_eq!(result.exit, Exit::ConfigProblem, "{}", result.out);
+        assert!(result.out.is_empty(), "no report at all: {}", result.out);
+        assert!(
+            result.err.contains("packages/domain/src") && result.err.contains("directory"),
+            "{}",
+            result.err
+        );
+        assert!(
+            result.err.contains("--paths 'packages/domain/src/**'"),
+            "names what to run instead: {}",
+            result.err
+        );
+    }
+
     /// A clean file exits zero and says so, so a hook can tell "checked and
     /// fine" from "nothing happened".
     #[test]

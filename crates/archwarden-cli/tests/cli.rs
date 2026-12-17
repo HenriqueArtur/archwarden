@@ -1507,6 +1507,49 @@ fn a_freeze_accepts_what_is_there_and_reports_what_arrives() {
         .success();
 }
 
+/// Issue #187, as it was met: a turn deletes a file and the folder it lived
+/// in, and the end-of-turn hook reported the nearest folders still standing
+/// -- `packages/domain/src` -- as *files* whose name matched no pattern. The
+/// full `check` over the same tree is clean, and so is the hook now.
+#[test]
+fn the_stop_hook_never_judges_a_directory_as_a_file() {
+    let dir = repo(&[
+        (
+            "arch.config.json",
+            r#"{"version":0,"rules":[
+                {"type":"structure","id":"package-holds-code-under-src","level":"error",
+                 "roots":["packages/*"],"allowed_subfolders":["src"],
+                 "filename_patterns":["^package\\.json$"]}]}"#,
+        ),
+        ("packages/domain/package.json", "{}"),
+        ("packages/domain/src/kept.ts", "export {};\n"),
+        ("packages/domain/src/gone/index.ts", "export {};\n"),
+    ]);
+    git_init(dir.path());
+    for args in [&["add", "-A"][..], &["commit", "-qm", "tree"][..]] {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(args)
+            .output()
+            .expect("git runs");
+    }
+    std::fs::remove_dir_all(dir.path().join("packages/domain/src/gone")).expect("delete");
+
+    archwarden()
+        .current_dir(dir.path())
+        .arg("check")
+        .assert()
+        .success();
+    archwarden()
+        .current_dir(dir.path())
+        .args(["hook", "claude-code"])
+        .write_stdin(r#"{"hook_event_name":"Stop"}"#)
+        .assert()
+        .success()
+        .stdout("{}\n");
+}
+
 /// A turn that broke nothing says nothing. A hook that spoke every turn is one
 /// somebody removes.
 #[test]
