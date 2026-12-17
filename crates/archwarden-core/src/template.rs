@@ -3,7 +3,8 @@
 //! A `naming` rule captures groups out of the filename with a regex, then
 //! builds the required export name from them. `docs/CONFIG.md` calls this a
 //! "small templating helper" and that is exactly the ambition: one placeholder
-//! form, seven case transforms, no conditionals, no loops.
+//! form, eight case transforms, no conditionals, no loops -- and no
+//! composition, which is decision 42.
 
 use std::fmt;
 
@@ -25,12 +26,16 @@ pub enum CaseTransform {
     Lower,
     /// Passes the capture through untouched.
     Raw,
+    /// `create-client` becomes `CREATE_CLIENT`. The one shape `upper` and
+    /// `snake` could only produce together, which a placeholder cannot say.
+    /// Issue #185.
+    Constant,
 }
 
 impl CaseTransform {
     /// Every transform, in the order `docs/RULES.md` lists them. Used to build
     /// error messages, so the list a user sees is never out of date.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Pascal,
         Self::Camel,
         Self::Kebab,
@@ -38,6 +43,7 @@ impl CaseTransform {
         Self::Upper,
         Self::Lower,
         Self::Raw,
+        Self::Constant,
     ];
 
     /// Parses a transform by the name used in a config template.
@@ -57,13 +63,14 @@ impl CaseTransform {
             Self::Upper => "upper",
             Self::Lower => "lower",
             Self::Raw => "raw",
+            Self::Constant => "constant",
         }
     }
 
     /// Applies the transform.
     #[must_use]
     pub fn apply(self, input: &str) -> String {
-        use heck::{ToKebabCase, ToLowerCamelCase, ToPascalCase, ToSnakeCase};
+        use heck::{ToKebabCase, ToLowerCamelCase, ToPascalCase, ToShoutySnakeCase, ToSnakeCase};
 
         match self {
             Self::Pascal => input.to_pascal_case(),
@@ -72,11 +79,12 @@ impl CaseTransform {
             Self::Snake => input.to_snake_case(),
             // `upper` and `lower` are case changes, not word-boundary
             // reshaping: separators are left exactly where they were. A caller
-            // who wants `CREATE_CLIENT` composes `snake` with `upper` at the
-            // config level rather than getting it by accident here.
+            // who wants `CREATE_CLIENT` asks for `constant`, which says so,
+            // rather than getting it by accident here.
             Self::Upper => input.to_uppercase(),
             Self::Lower => input.to_lowercase(),
             Self::Raw => input.to_owned(),
+            Self::Constant => input.to_shouty_snake_case(),
         }
     }
 }
@@ -100,6 +108,18 @@ pub enum TemplateError {
     /// A placeholder was not of the form `transform(group)`.
     #[error("placeholder `{{{{{placeholder}}}}}` must look like `pascal(name)`")]
     Malformed {
+        /// The placeholder body, without the braces.
+        placeholder: String,
+    },
+    /// A transform applied to a transform: `{{upper(snake(t))}}`. One
+    /// transform per placeholder is the whole language; decision 42.
+    #[error(
+        "placeholder `{{{{{placeholder}}}}}` applies a transform to a transform, \
+         and a placeholder takes one -- for `SCREAMING_SNAKE_CASE`, write \
+         `constant({group})`",
+        group = innermost(placeholder)
+    )]
+    Nested {
         /// The placeholder body, without the braces.
         placeholder: String,
     },
@@ -159,6 +179,13 @@ where
     }
 }
 
+/// The capture group at the bottom of a nested placeholder: `t` for
+/// `upper(snake(t))`. Only for the message that refuses it.
+fn innermost(placeholder: &str) -> &str {
+    let inner = placeholder.rsplit('(').next().unwrap_or(placeholder);
+    inner.split(')').next().unwrap_or(inner).trim()
+}
+
 /// Resolves one placeholder body (the text between `{{` and `}}`).
 fn resolve<F>(placeholder: &str, lookup: &F) -> Result<String, TemplateError>
 where
@@ -170,6 +197,11 @@ where
 
     let (transform_name, after_paren) = placeholder.trim().split_once('(').ok_or_else(malformed)?;
     let group = after_paren.strip_suffix(')').ok_or_else(malformed)?.trim();
+    if group.contains('(') {
+        return Err(TemplateError::Nested {
+            placeholder: placeholder.trim().to_owned(),
+        });
+    }
     let transform_name = transform_name.trim();
 
     let transform =
@@ -217,6 +249,7 @@ mod tests {
             ("{{upper(name)}}", "CREATE-CLIENT"),
             ("{{lower(name)}}", "create-client"),
             ("{{raw(name)}}", "create-client"),
+            ("{{constant(name)}}", "CREATE_CLIENT"),
         ];
         for (template, expected) in cases {
             let out = render(template, captures).expect("should render");
@@ -237,6 +270,48 @@ mod tests {
             render("{{snake(n)}}", pascal).expect("renders"),
             "create_client"
         );
+    }
+
+    /// Issue #185. `<kebab>.table.ts` exporting `<SCREAMING_SNAKE>_TABLE` is a
+    /// convention 66 of 72 files kept on their own and no template could say:
+    /// `upper` keeps the hyphens and helpers do not compose. `constant`
+    /// reshapes the words, from any of the spellings a capture arrives in.
+    #[test]
+    fn constant_spells_any_input_in_screaming_snake_case() {
+        let from = |input: &'static str| {
+            render("{{constant(t)}}_TABLE", move |g: &str| {
+                (g == "t").then(|| input.to_owned())
+            })
+            .expect("renders")
+        };
+
+        assert_eq!(
+            from("wallet-payout-allocation"),
+            "WALLET_PAYOUT_ALLOCATION_TABLE"
+        );
+        assert_eq!(from("consumer_unit"), "CONSUMER_UNIT_TABLE");
+        assert_eq!(from("ConsumerUnit"), "CONSUMER_UNIT_TABLE");
+        assert_eq!(from("consumerUnit2"), "CONSUMER_UNIT2_TABLE");
+    }
+
+    /// Transforms do not compose, and saying so beats the error this used to
+    /// give: `{{upper(snake(t))}}` read `snake(t)` as the *name of a capture
+    /// group*, and told the user their regex did not define it. The refusal
+    /// names what was written and the transform it was reaching for.
+    /// Decision 42.
+    #[test]
+    fn a_transform_of_a_transform_is_refused_and_points_at_constant() {
+        let err = render("{{upper(snake(name))}}_TABLE", captures).expect_err("refused");
+
+        assert_eq!(
+            err,
+            TemplateError::Nested {
+                placeholder: "upper(snake(name))".to_owned(),
+            }
+        );
+        let message = err.to_string();
+        assert!(message.contains("`constant(name)`"), "{message}");
+        assert!(!message.contains("capture group"), "{message}");
     }
 
     /// Literal text around a placeholder survives. `signature_hint` relies on
@@ -274,7 +349,7 @@ mod tests {
             render("{{pascalcase(name)}}", captures),
             Err(TemplateError::UnknownTransform {
                 name: "pascalcase".to_owned(),
-                available: "pascal, camel, kebab, snake, upper, lower, raw".to_owned(),
+                available: "pascal, camel, kebab, snake, upper, lower, raw, constant".to_owned(),
             })
         );
     }

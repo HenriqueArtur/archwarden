@@ -34,6 +34,14 @@ findings that were always false will go away. The cache rebuilds itself once.
   "wrong, not fixed yet"; this says "right, and here is the whole list", in a
   diff somebody reviews. `config doctor` warns with `except-matches-nothing`
   about an entry that matches no file the rule covers. Issue #184.
+- **`constant`, an eighth template transform**: `create-client` becomes
+  `CREATE_CLIENT`, from kebab, snake, Pascal or camel input. A `naming` rule
+  can now ask `wallet-payout-allocation.table.ts` for
+  `WALLET_PAYOUT_ALLOCATION_TABLE` with `{{constant(t)}}_TABLE`, which `upper`
+  (it keeps the hyphens) could not. Transforms still do not compose:
+  `{{upper(snake(t))}}` is refused with a message naming `constant`, instead
+  of one claiming `snake(t)` was an undefined capture group. Issue #185,
+  decision 42.
 - **`CommonJS` is read.** `require('./x')` is an import wherever it is written,
   binding the names it is assigned to (`const { a } = require('./x')` imports
   `a`), and `require(name)` is an import this cannot read, on the terms

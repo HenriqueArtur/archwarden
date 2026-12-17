@@ -17,6 +17,37 @@ Consequences: what this locks us into or unlocks.
 
 ---
 
+### 42 — A template gains a transform, not composition
+Status: accepted.
+Context: issue #185. 72 table files named `<kebab>.table.ts` export
+`<SCREAMING_SNAKE>_TABLE`; 66 already did, and no `naming` rule could keep
+the convention. `upper` changes case and leaves the hyphens, `snake` leaves
+the case, and `{{upper(snake(t))}}` was refused with a message claiming
+`snake(t)` was a capture group the regex did not define. Two remedies were
+on offer: an eighth transform, or helpers that compose.
+Decision: an eighth transform, `constant` — `create-client`,
+`create_client`, `CreateClient` and `createClient` all become
+`CREATE_CLIENT`. A placeholder stays one transform of one capture group. A
+nested one is refused by name, and the refusal points at `constant`.
+Alternatives:
+- **Composition, `{{upper(snake(t))}}`.** Rejected for now. It turns a
+  placeholder into an expression language: precedence a reader has to work
+  out, error messages that have to say *which* level failed, and a `scaffold`
+  and `describe` that have to render the chain back. Every composition anyone
+  has asked for is one of a handful of named cases, and a case named once in
+  the code is read by everyone after. If a second request needs a shape no
+  transform has, that is when the trade changes.
+- **Make `upper` replace separators.** Rejected: `upper` is documented and
+  tested as a case change that leaves separators where they are, and a rule
+  written against that would change what it reports without its config
+  changing.
+Consequences: the transform list is eight names and every surface that
+prints it — the unknown-transform error, `docs/RULES.md`, `docs/CONFIG.md` —
+says so. A config using `{{upper(snake(t))}}` gets a refusal that names the
+fix instead of one that names the wrong problem.
+
+---
+
 ### 41 — `CommonJS` is read off the AST, into the facts an ES module already fills
 Status: accepted.
 Context: the JS/TS front-end took its imports and exports from `oxc`'s module
