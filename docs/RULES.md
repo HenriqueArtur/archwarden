@@ -1377,6 +1377,15 @@ Measured on a 10 000-file repository with 30 000 in-repo edges:
 | `import-boundary` over everything | 0.12 s | 23 MB |
 | the same, plus `import-cycle` | 0.23 s | 29 MB |
 
+That table is from a synthetic repository, and it hid the real cost.
+`import-cycle` searched for a loop from *every* file, over everything that file
+could reach. On a real 10 700-file monorepo whose barrels let most files reach
+most of the others, that was 25 of the run's 27 seconds, with a warm cache.
+Since 0.38 the graph's strongly connected components are worked out once. A
+file in none is on no loop and costs nothing, and the search from a file that
+is on one never leaves its component. The same run takes 2.6 seconds, and
+reports the same 82 loops with the same chains.
+
 The run stops being proportional to the scope and becomes proportional to the
 repository. Holding the edges is the small part — about 5 MB for 30 000 of them
 — and the resolution pass is the rest.

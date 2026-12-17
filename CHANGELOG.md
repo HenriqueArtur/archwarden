@@ -59,6 +59,13 @@ findings that were always false will go away. The cache rebuilds itself once.
 
 ### Changed
 
+- **`import-cycle` is about ten times faster on a large repository**, with
+  the same findings. It searched for a loop from every file over everything
+  that file could reach: on a real 10 700-file monorepo that was 25 of a warm
+  `check`'s 27 seconds. The graph's strongly connected components are now
+  worked out once. A file in none answers at once, and a search never leaves
+  the component it starts in. The same `check` takes 2.6 seconds and reports
+  the same 82 loops, chain for chain.
 - **Cache format 17 → 18.** No field changed; every `CommonJS` file's facts
   did, and facts are keyed by content hash, so an unedited file would otherwise
   keep the empty ones.
