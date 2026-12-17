@@ -9,12 +9,18 @@ use archwarden_engine::walk::RepoTree;
 use crate::verify::probes::{a_directory_in_scope, unclaimed_name};
 use crate::verify::{PROBE, Verdict};
 
-/// A directory this rule covers, emptied.
+/// A directory this rule covers, offered a violation of each half it has.
 ///
-/// The cleanest synthesis of the six: a rule that asks for files is violated
-/// by a directory with none, and nothing has to be invented -- unlike `naming`,
-/// where a violating input is a filename and producing one means running a
-/// regex backwards.
+/// A rule that asks for files is violated by a directory with none, and
+/// nothing has to be invented -- unlike `naming`, where a violating input is a
+/// filename and producing one means running a regex backwards. A rule that
+/// forbids files is violated by one of them, planted.
+///
+/// Probing only the first half reported a rule that only forbids -- "one
+/// package manager" -- as enforcing nothing: there was nothing for an empty
+/// directory to be missing. That fails `config doctor --strict` on a rule
+/// `check` enforces. Issue #186. Each half the rule has gets a probe, and the
+/// rule is verified if any fires, as a `structure` rule's two axes are.
 pub(crate) fn a_directory_holding_nothing(
     rule: &CompiledRule,
     engine: &dyn RuleEngine,
@@ -28,18 +34,67 @@ pub(crate) fn a_directory_holding_nothing(
             ),
         };
     };
+    let shown = shown(directory);
 
-    let findings = engine.check_directory(DirectoryContext {
-        path: directory,
-        subdirectories: &[],
-        files: &[],
-    });
+    let (requires, forbidden) = match &rule.kind {
+        CompiledRuleKind::Presence {
+            require,
+            require_any,
+            forbid,
+        } => (
+            !require.is_empty() || !require_any.is_empty(),
+            forbid.first(),
+        ),
+        _ => (true, None),
+    };
 
-    let on = format!("`{directory}` holding none of the files it requires");
-    if findings.is_empty() {
-        Verdict::Silent { on }
+    let mut attempted = Vec::new();
+
+    if requires {
+        let on = format!("`{shown}` holding none of the files it requires");
+        let findings = engine.check_directory(DirectoryContext {
+            path: directory,
+            subdirectories: &[],
+            files: &[],
+        });
+        if !findings.is_empty() {
+            return Verdict::Fires { on };
+        }
+        attempted.push(on);
+    }
+
+    if let Some(name) = forbidden {
+        let on = format!("a `{name}` in `{shown}`");
+        let findings = engine.check_directory(DirectoryContext {
+            path: directory,
+            subdirectories: &[],
+            files: std::slice::from_ref(name),
+        });
+        if !findings.is_empty() {
+            return Verdict::Fires { on };
+        }
+        attempted.push(on);
+    }
+
+    if attempted.is_empty() {
+        return Verdict::Silent {
+            on: format!("`{shown}`, which it constrains in no way at all"),
+        };
+    }
+
+    Verdict::Silent {
+        on: attempted.join(", and "),
+    }
+}
+
+/// A directory as a reader should see it, with the repository root spelled
+/// `.` rather than as a blank between backticks. Issue #186, and the same
+/// call `check`'s report made for #177.
+fn shown(directory: &archwarden_core::path::RepoRelPath) -> &str {
+    if directory.as_str().is_empty() {
+        "."
     } else {
-        Verdict::Fires { on }
+        directory.as_str()
     }
 }
 
@@ -74,7 +129,7 @@ pub(crate) fn forbidden_subfolder(
 
     if constrains_subfolders(&rule.kind) {
         let probe = unclaimed_name(&rule.kind);
-        let on = format!("an unlisted `{probe}/` folder in `{directory}`");
+        let on = format!("an unlisted `{probe}/` folder in `{}`", shown(directory));
         let findings = engine.check_directory(DirectoryContext {
             path: directory,
             subdirectories: std::slice::from_ref(&probe),
@@ -91,7 +146,7 @@ pub(crate) fn forbidden_subfolder(
         // probe marker, with capitals and an extension the patterns are written
         // against. `unclaimed_filename` checks it rather than assuming.
         let probe = unclaimed_filename(&rule.kind);
-        let on = format!("a file named `{probe}` in `{directory}`");
+        let on = format!("a file named `{probe}` in `{}`", shown(directory));
         let findings = engine.check_directory(DirectoryContext {
             path: directory,
             subdirectories: &[],
@@ -107,7 +162,10 @@ pub(crate) fn forbidden_subfolder(
     // covers, which is exactly the state this command was written to name.
     if attempted.is_empty() {
         return Verdict::Silent {
-            on: format!("`{directory}`, which it constrains in no way at all"),
+            on: format!(
+                "`{}`, which it constrains in no way at all",
+                shown(directory)
+            ),
         };
     }
 

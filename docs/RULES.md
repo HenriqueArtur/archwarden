@@ -710,6 +710,12 @@ pattern is a search.
 
 Decision 39, issue #177.
 
+**Proving it bites.** `config verify-rules` plants the first `forbid` name in a
+directory the rule covers, as it empties one to prove `require`. A rule with
+both halves is verified if either fires. Issue #186: before that, a rule that
+only forbids was probed by taking away files it never required, and reported
+as enforcing nothing.
+
 **Cannot express**: "this file needs *that* file", where the second is named
 relative to the first rather than to the directory. That is `pair`, next —
 see issue #45.

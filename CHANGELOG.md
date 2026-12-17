@@ -67,6 +67,12 @@ findings that were always false will go away. The cache rebuilds itself once.
   comparing, and a document that differs in nothing else is left as it is,
   including on a run that writes others. A change in what it says is still
   reported. Issue #188.
+- **`config verify-rules` proves a `presence` rule that only forbids.** It
+  was probed by emptying a directory, which a rule with no `require` has no
+  reason to report, so a working "one package manager" rule was listed as
+  enforcing nothing and failed `config doctor --strict`. A forbidden name is
+  now planted, and a rule with both halves is verified if either fires. The
+  repository root reads as `.` in the verdict, not as a blank. Issue #186.
 - **`serde_json` 1.0.151 → 1.0.157**, for RUSTSEC-2026-0649, -0650 and -0659.
   The one that reaches this binary is -0650: parsing a deeply nested value
   could overflow the stack, and every workspace `package.json` is parsed into
