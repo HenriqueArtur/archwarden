@@ -1323,6 +1323,7 @@ mod tests {
                         symbol: "Event.save".to_owned(),
                         imported_from: "@org/domain/event".to_owned(),
                         with_options: Vec::new(),
+                        except: archwarden_core::glob::PathSet::default(),
                     },
                 ),
             ]),

@@ -113,8 +113,8 @@ use decisions::{
     superseded_but_still_enforced, unenforceable_but_a_rule_keeps_it,
 };
 use repository::{
-    module_nobody_references, module_scope_matches_nothing, module_wearing_no_kind,
-    only_a_default_export, pattern_matches_nothing, rule_evaluates_nothing,
+    except_matches_nothing, module_nobody_references, module_scope_matches_nothing,
+    module_wearing_no_kind, only_a_default_export, pattern_matches_nothing, rule_evaluates_nothing,
     rule_reaches_outside_its_module, rule_reads_an_unread_language, scope_matches_nothing,
     symbol_never_imported,
 };
@@ -161,6 +161,7 @@ pub fn examine_repository(
         scope_matches_nothing(rule, tree, &mut concerns);
         rule_reaches_outside_its_module(config, rule, tree, &mut concerns);
         pattern_matches_nothing(config, rule, tree, &mut concerns);
+        except_matches_nothing(config, rule, tree, &mut concerns);
         symbol_never_imported(root, config, rule, engine.as_ref(), tree, &mut concerns);
         only_a_default_export(root, config, rule, engine.as_ref(), tree, &mut concerns);
         // Before the catch-all below, because this is the specific reason a
@@ -2223,11 +2224,71 @@ mod tests {
                     symbol: "Event.save".to_owned(),
                     imported_from: "@org/domain/event".to_owned(),
                     with_options: Vec::new(),
+                    except: archwarden_core::glob::PathSet::default(),
                 },
             )]),
         );
 
         assert_eq!(codes, ["pattern-matches-nothing"]);
+    }
+
+    /// Issue #184. An exception is a closed list written in front of a
+    /// reviewer, and a list nobody prunes is one that grows quietly: the
+    /// route was renamed, the entry still exempts a path that is not there,
+    /// and the next file to land at that path is exempt without anyone
+    /// having said so. Each entry matching no file the rule covers is named.
+    #[test]
+    fn an_exception_matching_no_file_the_rule_covers_is_reported() {
+        let (guard, root) = tree_at(&[
+            ("src/auth/route.post.ts", "export function POST() {}"),
+            ("src/orders/route.post.ts", "export function POST() {}"),
+            ("src/orders/notes.md", "# not a route"),
+        ]);
+        let config = config(vec![rule(
+            "audit",
+            &["src/*"],
+            CompiledRuleKind::CallObligation {
+                file_pattern: Pattern::compile(r"^route\.post\.ts$").expect("valid"),
+                symbol: "Event.save".to_owned(),
+                imported_from: "@org/domain/event".to_owned(),
+                with_options: Vec::new(),
+                except: archwarden_core::glob::PathSet::compile([
+                    "src/auth/**".to_owned(),
+                    "src/login/**".to_owned(),
+                    // A file in scope, and not one the rule is about.
+                    "src/orders/notes.md".to_owned(),
+                ])
+                .expect("valid globs"),
+            },
+        )]);
+        let tree = archwarden_engine::walk::walk(&root, &config).expect("walks");
+        let concerns: Vec<Concern> = examine_repository(&root, &config, &tree)
+            .into_iter()
+            .filter(|concern| concern.code == "except-matches-nothing")
+            .collect();
+        drop(guard);
+
+        let named: Vec<&str> = concerns
+            .iter()
+            .map(|concern| concern.message.as_str())
+            .collect();
+        assert_eq!(concerns.len(), 2, "{named:?}");
+        assert!(
+            named.iter().any(|m| m.contains("`src/login/**`")),
+            "{named:?}"
+        );
+        assert!(
+            named.iter().any(|m| m.contains("`src/orders/notes.md`")),
+            "{named:?}"
+        );
+        assert!(
+            concerns.iter().all(|concern| concern
+                .rule_id
+                .as_ref()
+                .map(archwarden_core::ids::RuleId::as_str)
+                == Some("audit")),
+            "{named:?}"
+        );
     }
 
     /// A `call-obligation` naming a module nothing in scope imports. One file
@@ -2244,6 +2305,7 @@ mod tests {
                     symbol: "Event.save".to_owned(),
                     imported_from: module.to_owned(),
                     with_options: Vec::new(),
+                    except: archwarden_core::glob::PathSet::default(),
                 },
             )])
         };
@@ -2284,6 +2346,7 @@ mod tests {
                     symbol: "Event.save".to_owned(),
                     imported_from: "@org/domain/event".to_owned(),
                     with_options: Vec::new(),
+                    except: archwarden_core::glob::PathSet::default(),
                 },
             )]),
         );

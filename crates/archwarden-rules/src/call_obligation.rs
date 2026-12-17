@@ -35,6 +35,7 @@ pub struct CallObligationEngine {
     symbol: String,
     imported_from: String,
     with_options: Vec<(String, Option<String>)>,
+    except: archwarden_core::glob::PathSet,
 }
 
 impl CallObligationEngine {
@@ -48,6 +49,7 @@ impl CallObligationEngine {
             symbol,
             imported_from,
             with_options,
+            except,
         } = &rule.kind
         else {
             return None;
@@ -59,6 +61,7 @@ impl CallObligationEngine {
             symbol,
             imported_from,
             with_options,
+            except,
         ))
     }
 
@@ -75,6 +78,7 @@ impl CallObligationEngine {
         symbol: &str,
         imported_from: &str,
         with_options: &[(String, Option<String>)],
+        except: &archwarden_core::glob::PathSet,
     ) -> Self {
         Self {
             id: rule.id.clone(),
@@ -85,6 +89,7 @@ impl CallObligationEngine {
             symbol: symbol.to_owned(),
             imported_from: imported_from.to_owned(),
             with_options: with_options.to_vec(),
+            except: except.clone(),
         }
     }
 
@@ -234,7 +239,11 @@ impl RuleEngine for CallObligationEngine {
     }
 
     fn applies_to(&self, path: &RepoRelPath) -> bool {
+        // An exception is out of the population, not a finding suppressed:
+        // every surface that asks "is this file one the rule is about" --
+        // `describe`, the hook, `explain` -- gets the same answer. Issue #184.
         self.scope.contains_file(path.as_path())
+            && !self.except.is_match(path.as_path())
             && path
                 .file_name()
                 .is_some_and(|name| self.file_pattern.is_match(name))
@@ -328,6 +337,7 @@ mod tests {
                 symbol: symbol.to_owned(),
                 imported_from: "x".to_owned(),
                 with_options: Vec::new(),
+                except: archwarden_core::glob::PathSet::default(),
             }
             .root()
             .to_owned()
@@ -367,12 +377,38 @@ mod tests {
                 symbol: "Event.save".to_owned(),
                 imported_from: "@flowmaatik/domain/event".to_owned(),
                 with_options: Vec::new(),
+                except: archwarden_core::glob::PathSet::default(),
             },
         }
     }
 
     fn engine() -> CallObligationEngine {
         CallObligationEngine::from_rule(&rule()).expect("a call-obligation rule")
+    }
+
+    /// Issue #184. A file the rule names as an exception is outside its
+    /// population: not reported for missing the call, and not in `applies_to`
+    /// either, which is what every other surface asks. Its neighbour, which
+    /// the glob does not cover, still is.
+    #[test]
+    fn an_excepted_file_is_not_one_the_rule_is_about() {
+        let mut rule = rule();
+        if let CompiledRuleKind::CallObligation { except, .. } = &mut rule.kind {
+            *except = archwarden_core::glob::PathSet::compile([
+                "apps/app/src/app/api/clients/**".to_owned()
+            ])
+            .expect("valid glob");
+        }
+        let engine = CallObligationEngine::from_rule(&rule).expect("a call-obligation rule");
+
+        let excepted = path("apps/app/src/app/api/clients/route.post.ts");
+        assert!(!engine.applies_to(&excepted));
+        assert!(check(&engine, &facts(&[], &[])).is_empty());
+
+        assert!(
+            engine.applies_to(&path("apps/app/src/app/api/orders/route.post.ts")),
+            "an exception is a closed list, not a widening one"
+        );
     }
 
     /// The same rule, asking for options. Issue #164.
@@ -757,6 +793,7 @@ mod tests {
                 symbol: "saveEvent".to_owned(),
                 imported_from: "@flowmaatik/domain/event".to_owned(),
                 with_options: Vec::new(),
+                except: archwarden_core::glob::PathSet::default(),
             },
             ..rule()
         })
