@@ -19,6 +19,10 @@
 //! every file's *facts* to answer "who imports whom" would keep every export,
 //! every call and every name in memory for data nothing reads.
 //!
+//! A loop query is not the per-file walk it looks like. The strongly
+//! connected components are worked out once, O(edges), and a file outside
+//! every one answers at once; see [`ImportGraph::cycle_through`].
+//!
 //! It is still O(edges) to build and O(edges) per query, so it is built only
 //! when a rule asks — `RuleEngine::needs_graph`, gated the way `reads_files`
 //! already gates the cache. dependency-cruiser's performance complaints are
@@ -26,6 +30,7 @@
 //! should not pay for one.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use crate::{facts::FileFacts, path::RepoRelPath};
 
@@ -95,6 +100,12 @@ pub struct ImportGraph {
     /// still not here: nothing asks "who imports this?", and an index with no
     /// reader is the thing that note refuses.
     edges: BTreeMap<RepoRelPath, Vec<Edge>>,
+    /// Which loop-bearing component each file sits in, counting type
+    /// imports. Worked out once, the first time a cycle is asked about. See
+    /// [`ImportGraph::cycle_through`].
+    with_types: OnceLock<BTreeMap<RepoRelPath, usize>>,
+    /// The same, with type imports left out.
+    without_types: OnceLock<BTreeMap<RepoRelPath, usize>>,
 }
 
 impl ImportGraph {
@@ -116,7 +127,11 @@ impl ImportGraph {
             }
         }
 
-        Self { edges }
+        Self {
+            edges,
+            with_types: OnceLock::new(),
+            without_types: OnceLock::new(),
+        }
     }
 
     /// What `from` imports directly.
@@ -145,7 +160,18 @@ impl ImportGraph {
         from: &RepoRelPath,
         include_type_only: bool,
     ) -> Option<Vec<RepoRelPath>> {
-        self.shortest(from, &|reached| reached == from, include_type_only)
+        // Every loop through a file lies inside its strongly connected
+        // component, so a file in none of more than one file is on no loop,
+        // and the search never has to leave the component it starts in.
+        // Pruning there changes no answer: a branch that leaves the component
+        // cannot come back to `from`, and the order the remaining branches
+        // are walked in is the order they were always walked in. What it
+        // changes is the cost -- a search per file over everything the file
+        // can reach, which on a 10 000-file repository was most of a run.
+        let components = self.components(include_type_only);
+        let mine = components.get(from)?;
+        let within = |next: &RepoRelPath| components.get(next) == Some(mine);
+        self.shortest(from, &|reached| reached == from, &within, include_type_only)
             .map(|mut chain| {
                 chain.insert(0, from.clone());
                 chain
@@ -171,7 +197,12 @@ impl ImportGraph {
         target: &dyn Fn(&RepoRelPath) -> bool,
         include_type_only: bool,
     ) -> Option<Vec<RepoRelPath>> {
-        let chain = self.shortest(from, &|reached| target(reached), include_type_only)?;
+        let chain = self.shortest(
+            from,
+            &|reached| target(reached),
+            &|_| true,
+            include_type_only,
+        )?;
         if chain.len() < 2 {
             return None;
         }
@@ -180,6 +211,99 @@ impl ImportGraph {
                 .chain(chain)
                 .collect::<Vec<_>>(),
         )
+    }
+
+    /// Each file on a loop, mapped to the strongly connected component it
+    /// shares with the rest of that loop.
+    ///
+    /// Tarjan's algorithm, iterative so a deep import chain cannot overflow
+    /// the stack, and O(files + edges) once. Components of one file are left
+    /// out: self-imports are dropped when the graph is built, so a lone file
+    /// is on no loop.
+    fn components(&self, include_type_only: bool) -> &BTreeMap<RepoRelPath, usize> {
+        let slot = if include_type_only {
+            &self.with_types
+        } else {
+            &self.without_types
+        };
+        slot.get_or_init(|| self.strongly_connected(include_type_only))
+    }
+
+    fn strongly_connected(&self, include_type_only: bool) -> BTreeMap<RepoRelPath, usize> {
+        let followed = |edge: &Edge| include_type_only || !edge.type_only;
+
+        let mut index: BTreeMap<&RepoRelPath, usize> = BTreeMap::new();
+        let mut low: BTreeMap<&RepoRelPath, usize> = BTreeMap::new();
+        let mut on_stack: BTreeSet<&RepoRelPath> = BTreeSet::new();
+        let mut stack: Vec<&RepoRelPath> = Vec::new();
+        let mut found: BTreeMap<RepoRelPath, usize> = BTreeMap::new();
+        let mut next_index = 0;
+        let mut next_component = 0;
+
+        for root in self.edges.keys() {
+            if index.contains_key(root) {
+                continue;
+            }
+            // Each frame is a file and how many of its edges are done.
+            let mut frames: Vec<(&RepoRelPath, usize)> = vec![(root, 0)];
+            index.insert(root, next_index);
+            low.insert(root, next_index);
+            next_index += 1;
+            stack.push(root);
+            on_stack.insert(root);
+
+            while let Some(frame) = frames.last_mut() {
+                let here = frame.0;
+                if let Some(edge) = self.out(here).get(frame.1) {
+                    frame.1 += 1;
+                    if !followed(edge) {
+                        continue;
+                    }
+                    let next = &edge.to;
+                    if let Some(&seen) = index.get(next) {
+                        if on_stack.contains(next) {
+                            let lowest = low.get(here).copied().unwrap_or(seen).min(seen);
+                            low.insert(here, lowest);
+                        }
+                    } else {
+                        index.insert(next, next_index);
+                        low.insert(next, next_index);
+                        next_index += 1;
+                        stack.push(next);
+                        on_stack.insert(next);
+                        frames.push((next, 0));
+                    }
+                    continue;
+                }
+
+                // Every edge of `here` is done: close it, and hand its low
+                // link to the file that reached it.
+                frames.pop();
+                let here_low = low.get(here).copied().unwrap_or_default();
+                if let Some(&(parent, _)) = frames.last() {
+                    let lowest = low.get(parent).copied().unwrap_or(here_low).min(here_low);
+                    low.insert(parent, lowest);
+                }
+                if Some(&here_low) == index.get(here) {
+                    let mut members = Vec::new();
+                    while let Some(member) = stack.pop() {
+                        on_stack.remove(member);
+                        members.push(member);
+                        if member == here {
+                            break;
+                        }
+                    }
+                    if members.len() > 1 {
+                        for member in members {
+                            found.insert(member.clone(), next_component);
+                        }
+                        next_component += 1;
+                    }
+                }
+            }
+        }
+
+        found
     }
 
     /// Breadth-first search, returning the chain of steps taken.
@@ -192,13 +316,14 @@ impl ImportGraph {
         &self,
         from: &RepoRelPath,
         accepts: &dyn Fn(&RepoRelPath) -> bool,
+        within: &dyn Fn(&RepoRelPath) -> bool,
         include_type_only: bool,
     ) -> Option<Vec<RepoRelPath>> {
         let mut seen: BTreeSet<&RepoRelPath> = BTreeSet::new();
         let mut queue: std::collections::VecDeque<Vec<&RepoRelPath>> =
             std::collections::VecDeque::new();
 
-        let followed = |edge: &Edge| include_type_only || !edge.type_only;
+        let followed = |edge: &Edge| (include_type_only || !edge.type_only) && within(&edge.to);
 
         for next in self.out(from).iter().filter(|edge| followed(edge)) {
             queue.push_back(vec![&next.to]);
@@ -500,5 +625,132 @@ mod tests {
             "the unresolved specifier is not an edge, and the type-only one is \
              an edge the query decides about"
         );
+    }
+
+    /// The search as it was before components, kept as the oracle: every
+    /// loop the pruned search reports, chain for chain, is the one this
+    /// reports. Only `within` differs, so this is `shortest` with nothing
+    /// pruned.
+    fn unpruned(graph: &ImportGraph, from: &RepoRelPath, types: bool) -> Option<Vec<RepoRelPath>> {
+        graph
+            .shortest(from, &|reached| reached == from, &|_| true, types)
+            .map(|mut chain| {
+                chain.insert(0, from.clone());
+                chain
+            })
+    }
+
+    /// Pruning to a file's component changes the cost and nothing else.
+    /// Hundreds of small graphs, dense enough to hold several components each
+    /// and loops of every length up to the depth limit, some edges
+    /// type-only, both settings of the flag, every file asked.
+    #[test]
+    fn pruning_to_a_component_reports_exactly_what_the_whole_search_did() {
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut random = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+
+        for _ in 0..300 {
+            let files = 3 + random(14);
+            let name = |n: u64| path(&format!("f{n}.ts"));
+            let graph = ImportGraph::of((0..files).map(|from| {
+                FileEdges {
+                    from: name(from),
+                    to: (0..random(4))
+                        .map(|_| Edge {
+                            to: name(random(files)),
+                            type_only: random(4) == 0,
+                        })
+                        .collect(),
+                }
+            }));
+
+            for file in 0..files {
+                for types in [true, false] {
+                    assert_eq!(
+                        graph.cycle_through(&name(file), types),
+                        unpruned(&graph, &name(file), types),
+                        "f{file}.ts, include_type_only = {types}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A file that reaches a loop is not on it. The search from it used to
+    /// walk the whole loop to find that out; now it is answered by the file
+    /// not being in a component at all.
+    #[test]
+    fn a_file_that_reaches_a_loop_is_not_on_it() {
+        let graph = graph(&[
+            ("a.ts", &["b.ts"]),
+            ("b.ts", &["c.ts"]),
+            ("c.ts", &["b.ts"]),
+        ]);
+
+        assert_eq!(
+            names(graph.cycle_through(&path("a.ts"), true)),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            names(graph.cycle_through(&path("b.ts"), true)),
+            ["b.ts", "c.ts", "b.ts"]
+        );
+    }
+
+    /// Only files on a loop are in a component, two loops are two
+    /// components, and a file importing nothing back is in none.
+    #[test]
+    fn a_component_holds_the_files_of_one_loop_and_no_lone_file() {
+        let graph = graph(&[
+            ("a.ts", &["b.ts"]),
+            ("b.ts", &["a.ts", "c.ts"]),
+            ("c.ts", &["d.ts"]),
+            ("d.ts", &["e.ts"]),
+            ("e.ts", &["d.ts"]),
+            ("lone.ts", &["a.ts"]),
+        ]);
+
+        let components = graph.components(true);
+        let of = |p: &str| components.get(&path(p)).copied();
+
+        assert_eq!(components.len(), 4, "{components:?}");
+        assert_eq!(of("a.ts"), of("b.ts"));
+        assert_eq!(of("d.ts"), of("e.ts"));
+        assert_ne!(of("a.ts"), of("d.ts"));
+        assert_eq!(of("c.ts"), None, "on the way between two loops, on neither");
+        assert_eq!(of("lone.ts"), None);
+    }
+
+    /// The flag is part of the question: a loop closed only by a type import
+    /// is a component when type imports count, and is not when they do not.
+    #[test]
+    fn a_loop_closed_by_a_type_import_is_a_component_only_when_types_count() {
+        let graph = ImportGraph::of(
+            [
+                FileEdges {
+                    from: path("a.ts"),
+                    to: vec![Edge {
+                        to: path("b.ts"),
+                        type_only: false,
+                    }],
+                },
+                FileEdges {
+                    from: path("b.ts"),
+                    to: vec![Edge {
+                        to: path("a.ts"),
+                        type_only: true,
+                    }],
+                },
+            ]
+            .into_iter(),
+        );
+
+        assert_eq!(graph.components(true).len(), 2);
+        assert!(graph.components(false).is_empty());
     }
 }
