@@ -34,6 +34,26 @@ pub const DEFAULT_REF: &str = "HEAD";
 /// that does not exist. Refused rather than treated as "nothing changed",
 /// which would silently show an empty report.
 pub fn changed_files(root: &Utf8Path, reference: &str) -> Result<Vec<String>, String> {
+    let (diff, untracked) = ask_git(root, reference)?;
+    Ok(collect(&diff, &untracked))
+}
+
+/// Every file that differs from `reference`, and nothing else.
+///
+/// [`changed_files`] adds the directories on the way to each file, because it
+/// is a *filter* and a structure finding names a directory. A caller that
+/// judges each entry as a file needs the opposite: handed a directory, the
+/// single-file check reads its name as a filename, which is issue #187.
+///
+/// # Errors
+/// As [`changed_files`].
+pub fn touched_files(root: &Utf8Path, reference: &str) -> Result<Vec<String>, String> {
+    let (diff, untracked) = ask_git(root, reference)?;
+    Ok(files(&diff, &untracked))
+}
+
+/// git's two answers: what differs from `reference`, and what is untracked.
+fn ask_git(root: &Utf8Path, reference: &str) -> Result<(String, String), String> {
     // `--relative` makes git report paths from `root` rather than from the
     // repository root. Those differ whenever `arch.config.json` does not sit
     // beside `.git`, and findings are relative to the config.
@@ -52,7 +72,23 @@ pub fn changed_files(root: &Utf8Path, reference: &str) -> Result<Vec<String>, St
         "list untracked files in",
     )?;
 
-    Ok(collect(&diff, &untracked))
+    Ok((diff, untracked))
+}
+
+/// Merges git's two answers into one sorted, deduplicated list of files.
+#[must_use]
+fn files(diff: &str, untracked: &str) -> Vec<String> {
+    let mut paths: Vec<String> = diff
+        .lines()
+        .chain(untracked.lines())
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect();
+
+    paths.sort();
+    paths.dedup();
+    paths
 }
 
 /// Merges git's two answers into one sorted, deduplicated list, with the
@@ -78,15 +114,10 @@ pub fn changed_files(root: &Utf8Path, reference: &str) -> Result<Vec<String>, St
 /// would hide.
 #[must_use]
 fn collect(diff: &str, untracked: &str) -> Vec<String> {
-    let mut paths: Vec<String> = Vec::new();
+    let touched = files(diff, untracked);
+    let mut paths = touched.clone();
 
-    for line in diff.lines().chain(untracked.lines()) {
-        let path = line.trim();
-        if path.is_empty() {
-            continue;
-        }
-        paths.push(path.to_owned());
-
+    for path in &touched {
         // The repository root is never added: an empty path would match
         // everything and turn the filter off.
         let mut ancestor = camino::Utf8Path::new(path).parent();
@@ -190,6 +221,50 @@ mod tests {
     #[test]
     fn a_top_level_file_adds_nothing() {
         assert_eq!(collect("package.json\n", ""), ["package.json"]);
+    }
+
+    /// The other list: what git named and nothing it did not. A caller that
+    /// judges each entry *as a file* must never be handed a directory, which
+    /// is what issue #187 was -- the end-of-turn hook reporting
+    /// `packages/domain/src` as a file whose name `src` matched no pattern.
+    #[test]
+    fn the_files_alone_carry_no_directory() {
+        assert_eq!(
+            files("a/b/c.ts\nz.ts\n", "a/b/d.ts\nz.ts\n"),
+            ["a/b/c.ts", "a/b/d.ts", "z.ts"]
+        );
+    }
+
+    /// Against a real repository: a file deleted with the folder it lived in
+    /// is named, and neither the folder nor the one above it is.
+    #[test]
+    fn a_real_repository_names_the_files_it_touched() {
+        let guard = tempfile::tempdir().expect("temp dir");
+        let root = camino::Utf8PathBuf::from_path_buf(guard.path().to_path_buf())
+            .expect("temp path is UTF-8");
+        let run = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root.as_std_path())
+                .args(args)
+                .output()
+                .expect("git runs")
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        std::fs::create_dir_all(root.join("src/gone")).expect("create dirs");
+        std::fs::write(root.join("src/gone/index.ts"), "export {};\n").expect("write");
+        std::fs::write(root.join("src/kept.ts"), "export {};\n").expect("write");
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", "first"]);
+
+        std::fs::remove_dir_all(root.join("src/gone")).expect("delete");
+
+        assert_eq!(
+            touched_files(&root, "HEAD").expect("answers"),
+            ["src/gone/index.ts"]
+        );
     }
 
     /// Against a real repository, which is the only way to know the flags are

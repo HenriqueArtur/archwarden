@@ -50,6 +50,15 @@ findings that were always false will go away. The cache rebuilds itself once.
 
 ### Fixed
 
+- **The end-of-turn hook no longer judges a folder as a file.** After a turn
+  that deleted files, it reported the nearest folders still standing --
+  `packages/domain/src` -- as files whose name matched none of a `structure`
+  rule's `filename_patterns`, on a tree the full `check` calls clean. It now
+  checks the files git names and nothing else; the folders on the way are
+  still judged, through the files beneath them. Issue #187.
+- **`check --file <directory>` is refused** with exit code 2 and a message
+  naming `check --paths '<dir>/**'`, instead of reading the folder's name as a
+  filename and reporting it.
 - **`serde_json` 1.0.151 → 1.0.157**, for RUSTSEC-2026-0649, -0650 and -0659.
   The one that reaches this binary is -0650: parsing a deeply nested value
   could overflow the stack, and every workspace `package.json` is parsed into

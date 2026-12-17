@@ -179,6 +179,10 @@ signal to use the repository's own installer instead.
 npx archwarden check --file packages/domain/src/order/calcs/total.ts --format json
 ```
 
+The path is a file, which need not exist yet. **A directory is refused**: exit
+code `2`, nothing on stdout, and a message on stderr naming the
+`check --paths '<dir>/**'` to run instead.
+
 ```json
 {
   "version": 0,
