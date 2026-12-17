@@ -53,7 +53,8 @@ pub struct Changes {
     pub created: Vec<Utf8PathBuf>,
     /// Documents whose generated half no longer matches the config.
     pub updated: Vec<Utf8PathBuf>,
-    /// Documents already byte-identical to what would be written.
+    /// Documents that already say what would be written. Spacing aside: see
+    /// [`same_document`].
     pub unchanged: Vec<Utf8PathBuf>,
 }
 
@@ -231,13 +232,34 @@ pub fn documents(root: &Utf8Path, config: &CompiledConfig) -> Vec<Document> {
         .collect()
 }
 
+/// Whether a document on disk says what its rendering says.
+///
+/// Blank lines and the spacing within a line are ignored, and nothing else
+/// is. These files are committed, so a repository's formatter reaches them:
+/// Biome puts blank lines inside the frontmatter, and comparing bytes made
+/// `config doctor` call every document out of date and `archwarden decisions`
+/// take the lines back out for the formatter to put back. Issue #188. The
+/// drift this exists to catch is the config saying something the document
+/// does not, and that is always a word.
+#[must_use]
+pub fn same_document(existing: &str, rendered: &str) -> bool {
+    fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+        text.lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|line| !line.is_empty())
+    }
+    words(existing).eq(words(rendered))
+}
+
 /// What writing them would change, without writing anything.
 #[must_use]
 pub fn changes(root: &Utf8Path, config: &CompiledConfig) -> Changes {
     let mut changes = Changes::default();
     for document in documents(root, config) {
         match std::fs::read_to_string(root.join(&document.path)) {
-            Ok(existing) if existing == document.body => changes.unchanged.push(document.path),
+            Ok(existing) if same_document(&existing, &document.body) => {
+                changes.unchanged.push(document.path);
+            }
             Ok(_) => changes.updated.push(document.path),
             Err(_) => changes.created.push(document.path),
         }
@@ -407,6 +429,30 @@ mod tests {
         assert!(
             !again.contains("archwarden never rewrites it"),
             "the prompt is replaced by what was written over it: {again}"
+        );
+    }
+
+    /// Issue #188. Blank lines and spacing are a formatter's, and a document
+    /// differing from its rendering in nothing else is the same document.
+    #[test]
+    fn spacing_is_not_a_difference_and_words_are() {
+        let rendered = "---\n# generated\nid: ADR-1\n---\n\n# Title\n\n- **a** — b\n";
+
+        assert!(same_document(
+            rendered,
+            "---\n\n# generated  \n\nid:  ADR-1\n---\n\n\n# Title\n\n-   **a** — b\n\n"
+        ));
+        assert!(!same_document(
+            rendered,
+            "---\n# generated\nid: ADR-2\n---\n\n# Title\n\n- **a** — b\n"
+        ));
+        assert!(
+            !same_document(rendered, "---\n# generated\nid: ADR-1\n---\n\n# Title\n"),
+            "a line gone is not spacing"
+        );
+        assert!(
+            !same_document("a b\n", "ab\n"),
+            "the space between two words is one, not none"
         );
     }
 

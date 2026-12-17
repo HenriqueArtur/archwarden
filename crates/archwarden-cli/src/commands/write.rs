@@ -150,7 +150,13 @@ pub(crate) fn write_decisions(
         return Exit::Clean;
     }
 
+    // Only what is new or says something different. A document that differs
+    // in spacing alone is left as the repository's formatter left it, or the
+    // two would undo each other on every run. Issue #188.
     for document in crate::decisions::documents(&merged.root, &compiled) {
+        if changes.unchanged.contains(&document.path) {
+            continue;
+        }
         let path = merged.root.join(&document.path);
         if let Some(parent) = path.parent()
             && let Err(error) = std::fs::create_dir_all(parent)
