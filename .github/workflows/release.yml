@@ -209,12 +209,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     if: startsWith(github.ref, 'refs/tags/v')
+    # Trusted publishing: npm trusts this workflow, on this repository, by an
+    # OIDC token GitHub mints for the run. No long-lived token to expire --
+    # which is how 0.38.0's first publish failed, on a token that had.
+    # Configured on npmjs.com per package, for `release.yml`; see
+    # docs/RELEASING.md.
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          node-version: "24"
           registry-url: "https://registry.npmjs.org"
+      # Trusted publishing needs npm 11.5.1 or later, and the npm a Node
+      # release bundles is whatever it was cut with.
+      - name: an npm that speaks OIDC
+        run: npm install -g npm@latest && npm --version
 
       # `download-artifact` v8 fails on a hash mismatch rather than warning,
       # which is what you want when the bytes downloaded here become the
@@ -244,25 +256,14 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
           node npm/build.mjs dist npm/dist "$VERSION"
 
-      - name: is there a token?
-        id: token
-        run: |
-          if [ -n "${{ secrets.NPM_TOKEN }}" ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::NPM_TOKEN is not set; nothing was published to npm"
-          fi
-
       # Platform packages first. The main package's `optionalDependencies`
       # name them at an exact version, so publishing it first would leave a
       # window where installing it resolves to nothing.
+      # Provenance comes with trusted publishing, unasked: each package's page
+      # on npm links back to the run and the commit that built it.
       - name: publish
-        if: steps.token.outputs.present == 'true'
         run: |
           for package in npm/dist/cli-*; do
             (cd "$package" && npm publish --access public)
           done
           (cd npm/dist/archwarden && npm publish --access public)
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

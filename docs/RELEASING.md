@@ -270,9 +270,24 @@ install silently and fail at first run in someone else's terminal. The `os` and
 `cpu` fields on each platform manifest are how the package manager knows to
 skip the four that are not yours.
 
-If `NPM_TOKEN` is not set the job warns and publishes nothing; the GitHub
-release still exists. That is a recoverable state — set the secret and re-run
-the job.
+**No token.** The job publishes by [trusted
+publishing](https://docs.npmjs.com/trusted-publishers): npm trusts
+`release.yml` on this repository through an OIDC token GitHub mints for the
+run, and provenance comes with it. 0.38.0's first publish is why: it failed
+on an `NPM_TOKEN` that had expired between two releases, with nothing to say
+so until the tag was pushed.
+
+Each of the six packages carries its own trusted publisher on npmjs.com —
+*Settings → Trusted publishing → GitHub Actions*, organization
+`HenriqueArtur`, repository `archwarden`, workflow `release.yml`, no
+environment, direct `npm publish` allowed. A seventh package needs the same
+before its first release through here. A new configuration expires unless a
+publish uses it within two days, so configure close to a release.
+
+If the publish step fails with `E404` or `ENEEDAUTH`, a package's trusted
+publisher is missing or does not match. The GitHub release exists either way,
+which is a recoverable state: fix the configuration on npm and re-run the
+job.
 
 ## After the tag
 
