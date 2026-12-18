@@ -1386,7 +1386,7 @@ file in none is on no loop and costs nothing, and the search from a file that
 is on one never leaves its component. The same run takes 2.6 seconds, and
 reports the same 82 loops with the same chains.
 
-`forbid_reaching` had the same shape, and since 0.39 the same remedy. The
+`forbid_reaching` had the same shape, and since 0.38 the same remedy. The
 files that can get to a forbidden target are worked out once per rule, by
 walking back from every target at once. A file that cannot get to one answers
 at once, and the search from one that can never enters a branch leading

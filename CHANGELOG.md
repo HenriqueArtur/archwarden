@@ -17,22 +17,6 @@ saying so.
 
 ## [Unreleased]
 
-### Changed
-
-- **`check` reads, parses and resolves files on several threads**, one per
-  core and never fewer than eight, then evaluates them in the order it always
-  did. Reports are byte-for-byte the same; only the time moves. The floor is
-  for trees served over a network filesystem, such as a VM's mount of the
-  host's checkout, where most of a file's cost is waiting.
-- **`forbid_reaching` is searched for the way `import-cycle` now is.** The
-  files that can get to a forbidden target are worked out once per rule, and
-  a file that cannot answers at once. The graph's internal maps are hashed
-  rather than ordered: comparing paths component by component on every step
-  of a search was most of the remaining time.
-- Together, on a 10 700-file monorepo with a warm cache: `check` went from
-  2.9 s to 0.56 s on a local disk, and from 7.5 s to 2.1 s on a two-core VM
-  over virtiofs.
-
 ## [0.38.0] — 2026-12-17
 
 **This changes what an existing, unchanged config reports**, on any repository
@@ -77,13 +61,23 @@ findings that were always false will go away. The cache rebuilds itself once.
 
 ### Changed
 
-- **`import-cycle` is about ten times faster on a large repository**, with
-  the same findings. It searched for a loop from every file over everything
-  that file could reach: on a real 10 700-file monorepo that was 25 of a warm
-  `check`'s 27 seconds. The graph's strongly connected components are now
-  worked out once. A file in none answers at once, and a search never leaves
-  the component it starts in. The same `check` takes 2.6 seconds and reports
-  the same 82 loops, chain for chain.
+- **`check` is 14 to 48 times faster on a large repository**, and
+  reports exactly what it did. On a 10 700-file monorepo with a warm cache it
+  went from 26.8 s to 0.56 s on a local disk, and from about 30 s to 2.2 s in
+  a two-core VM reading the checkout over virtiofs. Three changes:
+  - `import-cycle` searched for a loop from every file over everything that
+    file could reach. The graph's strongly connected components are now worked
+    out once; a file in none answers at once, and a search never leaves the
+    component it starts in. Same 82 loops, chain for chain.
+  - `forbid_reaching` had the same shape. The files that can get to a
+    forbidden target are worked out once per rule, and a file that cannot
+    answers at once. The graph's internal maps are hashed rather than ordered:
+    comparing paths component by component on every step was most of what
+    remained.
+  - Files are read, parsed and resolved on several threads, one per core and
+    never fewer than eight, then evaluated in the order they always were. The
+    floor is for trees served over a network filesystem, where most of a
+    file's cost is waiting.
 - **Cache format 17 → 18.** No field changed; every `CommonJS` file's facts
   did, and facts are keyed by content hash, so an unedited file would otherwise
   keep the empty ones.
