@@ -98,7 +98,8 @@ For the design behind the integration, see
 [`docs/AGENT-INTEGRATION.md`](docs/AGENT-INTEGRATION.md).
 
 `install-hooks --claude-code` (and `--gemini-cli`, the same three hooks in
-Gemini CLI's dialect) wires up three things at once: a hook that judges
+Gemini CLI's dialect; `--antigravity`, all but the end-of-turn one) wires up
+three things at once: a hook that judges
 a write before it lands, one that reports what a turn left behind, and one that
 puts the module map into a starting session — including after compaction, which
 is where the rules leave an agent's context without anyone noticing. It also
@@ -198,6 +199,7 @@ npx archwarden agent-guide > .archwarden/AGENT_RULES.md
 # install the hooks and the MCP server for supported harnesses
 npx archwarden install-hooks --claude-code
 npx archwarden install-hooks --gemini-cli
+npx archwarden install-hooks --antigravity
 
 # serve the same operations as MCP tools (the harness starts this itself)
 npx archwarden mcp

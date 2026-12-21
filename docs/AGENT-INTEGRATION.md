@@ -125,6 +125,8 @@ rejects the write on failure.
   `.claude/settings.json` that intercepts `Write` and `Edit` calls.
 - `archwarden install-hooks --gemini-cli` writes a `BeforeTool` hook in
   `.gemini/settings.json` that intercepts `write_file` and `replace`.
+- `archwarden install-hooks --antigravity` writes a `PreToolUse` hook in
+  `.agents/hooks.json` that intercepts `write_file` and `edit_file`.
 - Other harnesses as they gain equivalent hook APIs.
 - LSP diagnostics (v1) cover the editor-side case: agents that respect the
   LSP see the diagnostic in real time.
@@ -319,7 +321,14 @@ One-shot installer that writes the appropriate harness hook file.
   is not there gets `GEMINI.md` too, since naming one replaces the default.
   `--remove` takes out the hooks and the server and leaves `context.fileName`
   alone: a name in that list may be there for the project's own reasons.
-- Both flags at once install both. Other harnesses as their hook APIs
+- `--antigravity` — writes a hook named `archwarden` into
+  `.agents/hooks.json`, running `archwarden hook antigravity` under
+  `PreToolUse` (matched to `write_file|edit_file`) and `SessionStart`, and the
+  `archwarden` server into `.agents/mcp_config.json`. Antigravity reads
+  `AGENTS.md` on its own, so there is no context file to name. **No end-of-turn
+  hook:** Antigravity's `Stop` can only send the agent back to work, and the
+  end-of-turn report is a report. Decision 44.
+- Several flags at once install each. Other harnesses as their hook APIs
   stabilise.
 
 **One judgement, a dialect per harness.** Both harnesses ask the same three
@@ -330,6 +339,14 @@ the events, the tools that write, and how a refusal is spelled — Claude Code's
 `decision: "deny"` with a `reason` it hands the agent as the tool's error. That
 vocabulary is one table per harness (`Protocol` in `hook.rs`), and judging the
 write is the same code for both, so one file cannot get two answers. Decision 43.
+
+Antigravity CLI is a third dialect further from the other two: Claude Code's
+event names in a camelCase payload (`hookEventName`, `toolCall.name`,
+`toolCall.args.Path`/`Content`/`Append`, `Target`/`Replacement` for
+`edit_file`), a refusal of `{"decision": "deny", "reason": …}`, a note as
+`decision: "allow"` with the `reason` shown, and a session's context as
+`injectSteps`. Checked against Antigravity CLI 1.6.1: the payloads above are the
+ones it sent.
 
 **The harness has to be able to run it, and that is not something this can
 check.** The command written is the one that works *where the installer ran*,

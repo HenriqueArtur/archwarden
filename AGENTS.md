@@ -795,8 +795,8 @@ still means the project would rather you did it the other way.
 
 A repository may wire archwarden into a harness so invalid writes are rejected
 before they land. `npx archwarden install-hooks --claude-code` (or
-`--gemini-cli`, or both) writes it and prints the command it installed. For
-Claude Code that is `.claude/settings.json`:
+`--gemini-cli`, `--antigravity`, or several) writes it and prints the command it
+installed. For Claude Code that is `.claude/settings.json`:
 
 ```json
 {
@@ -818,6 +818,12 @@ hook gemini-cli`, under `BeforeTool` (matching `write_file|replace`),
 `AfterAgent` and `SessionStart`, beside the `archwarden` MCP server and with
 `AGENTS.md` added to `context.fileName` — which is how this file reaches you
 there. A refused write comes back as the tool's error, with the same message.
+
+For Antigravity CLI it is `.agents/hooks.json`: a hook named `archwarden`
+running `archwarden hook antigravity` under `PreToolUse` (matching
+`write_file|edit_file`) and `SessionStart`, with the MCP server in
+`.agents/mcp_config.json`. A refusal reaches you as the tool call's `reason`.
+There is no end-of-turn hook there; run `check` before you finish.
 
 If a write is denied, the message names the rules and points at
 `scaffold <path>`. Ask for the shape rather than trying variations.

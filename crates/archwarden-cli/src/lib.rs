@@ -206,11 +206,13 @@ fn run_harness(
         Command::InstallHooks {
             claude_code,
             gemini_cli,
+            antigravity,
             remove,
         } => {
             let harnesses: Vec<Harness> = [
                 (*claude_code, Harness::ClaudeCode),
                 (*gemini_cli, Harness::GeminiCli),
+                (*antigravity, Harness::Antigravity),
             ]
             .into_iter()
             .filter_map(|(asked, harness)| asked.then_some(harness))

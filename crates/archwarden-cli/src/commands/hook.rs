@@ -124,7 +124,7 @@ pub(crate) fn hook(
         crate::hook::Event::Other => return allow(harness, output),
     }
 
-    let argument = match crate::hook::target(&payload) {
+    let argument = match crate::hook::target(harness, &payload) {
         crate::hook::Target::Path(path) => path,
         // The one silence that is correct: most tools write no file, and a
         // word about each would be a hook nobody keeps.

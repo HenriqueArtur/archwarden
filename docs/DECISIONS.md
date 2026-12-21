@@ -17,6 +17,35 @@ Consequences: what this locks us into or unlocks.
 
 ---
 
+### 44 — Antigravity gets no end-of-turn hook
+Status: accepted.
+Context: the end-of-turn hook (issue #61) is where a rule about a group of files
+is judged, since the pre-write hook sees one write at a time and a `presence`
+rule makes every file of its group illegal until the group exists. It reports
+and never blocks: the writes have happened, and a hook that kept the agent
+going would be a loop waiting for a reason to start. Antigravity CLI's `Stop`
+offers one decision, `"continue"`, which sends the agent back to work with the
+reason as a system message; anything else lets the turn end, and nothing in
+between shows a message.
+Decision: `install-hooks --antigravity` installs `PreToolUse` and
+`SessionStart` and no `Stop`, and says so when it installs. What only a group
+of files can show is `check`'s, in CI and before a commit.
+Alternatives:
+- **Send the agent back to fix what landed.** Rejected for now: it turns a
+  report into a gate on the turn, which no other harness gets, and a finding
+  the agent cannot resolve -- a rule wanting a file it has no content for --
+  becomes a turn that does not end. Antigravity's `continuationActive` flag
+  would stop a second round, and would still spend one on every turn that
+  leaves a group half-made on purpose.
+- **Install `Stop` and say nothing.** Rejected: a hook installed to do nothing
+  is a file entry someone has to read to learn it is inert.
+Consequences: an Antigravity session is told, at its start and on every
+refused write, what the rules want; it is not told at the end of its turn that
+a group of files is incomplete. Revisit if Antigravity gains a way to show a
+message without continuing the turn.
+
+---
+
 ### 43 — A harness is a dialect of one protocol
 Status: accepted.
 Context: archwarden spoke one harness's hook protocol, Claude Code's, and Gemini
