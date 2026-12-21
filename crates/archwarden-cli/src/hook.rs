@@ -38,6 +38,8 @@ pub struct Protocol {
     pub name: &'static str,
     /// The project file its hooks are declared in.
     pub settings: &'static str,
+    /// The payload field naming the event.
+    pub event_field: &'static str,
     /// The event sent before a tool runs, which can refuse it.
     pub before_write: &'static str,
     /// The event sent once the agent has finished its turn.
@@ -60,6 +62,7 @@ impl Harness {
             Self::ClaudeCode => Protocol {
                 name: "claude-code",
                 settings: ".claude/settings.json",
+                event_field: "hook_event_name",
                 before_write: "PreToolUse",
                 turn_over: "Stop",
                 session: "SessionStart",
@@ -72,12 +75,54 @@ impl Harness {
             Self::GeminiCli => Protocol {
                 name: "gemini-cli",
                 settings: ".gemini/settings.json",
+                event_field: "hook_event_name",
                 before_write: "BeforeTool",
                 turn_over: "AfterAgent",
                 session: "SessionStart",
                 writers: "write_file|replace",
             },
+            // Claude Code's event names in a camelCase payload: the tool is
+            // `toolCall.name` and its arguments `toolCall.args`, capitalised.
+            // `Stop` is named so the event is recognised, and is not
+            // installed: decision 44.
+            Self::Antigravity => Protocol {
+                name: "antigravity",
+                settings: ".agents/hooks.json",
+                event_field: "hookEventName",
+                before_write: "PreToolUse",
+                turn_over: "Stop",
+                session: "SessionStart",
+                writers: "write_file|edit_file",
+            },
         }
+    }
+}
+
+/// The tool a payload names and the arguments it was called with, wherever the
+/// harness keeps them: `tool_name` and `tool_input` for Claude Code and Gemini
+/// CLI, `toolCall.name` and `toolCall.args` for Antigravity.
+fn tool_call(harness: Harness, event: &Value) -> (Option<&str>, Option<&Value>) {
+    match harness {
+        Harness::ClaudeCode | Harness::GeminiCli => (
+            event.get("tool_name").and_then(Value::as_str),
+            event.get("tool_input"),
+        ),
+        Harness::Antigravity => {
+            let call = event.get("toolCall");
+            (
+                call.and_then(|call| call.get("name"))
+                    .and_then(Value::as_str),
+                call.and_then(|call| call.get("args")),
+            )
+        }
+    }
+}
+
+/// The argument naming the file a tool writes.
+const fn path_argument(harness: Harness) -> &'static str {
+    match harness {
+        Harness::ClaudeCode | Harness::GeminiCli => "file_path",
+        Harness::Antigravity => "Path",
     }
 }
 
@@ -134,7 +179,7 @@ pub fn event(harness: Harness, payload: &str) -> Event {
     };
     let protocol = harness.protocol();
 
-    match parsed.get("hook_event_name").and_then(Value::as_str) {
+    match parsed.get(protocol.event_field).and_then(Value::as_str) {
         None => Event::PreToolUse,
         Some(name) if name == protocol.before_write => Event::PreToolUse,
         Some(name) if name == protocol.turn_over => Event::Stop,
@@ -187,7 +232,7 @@ pub enum Target {
 
 /// Reads the payload the harness sent.
 #[must_use]
-pub fn target(payload: &str) -> Target {
+pub fn target(harness: Harness, payload: &str) -> Target {
     let Ok(event) = serde_json::from_str::<Value>(payload) else {
         return Target::Unreadable;
     };
@@ -197,9 +242,9 @@ pub fn target(payload: &str) -> Target {
         return Target::Unreadable;
     }
 
-    event
-        .get("tool_input")
-        .and_then(|input| input.get("file_path"))
+    tool_call(harness, &event)
+        .1
+        .and_then(|input| input.get(path_argument(harness)))
         .and_then(Value::as_str)
         .map_or(Target::NoFile, |path| Target::Path(path.to_owned()))
 }
@@ -223,14 +268,30 @@ pub fn target(payload: &str) -> Target {
 #[must_use]
 pub fn pending(harness: Harness, payload: &str, on_disk: &str) -> Option<String> {
     let event: Value = serde_json::from_str(payload).ok()?;
-    let input = event.get("tool_input")?;
+    let (tool, input) = tool_call(harness, &event);
+    let input = input?;
 
-    // A whole document, which is the easy case and the common one.
+    // A whole document, which is the easy case and the common one. Antigravity's
+    // `write_file` may append instead, and then the document is what is there
+    // with the content after it.
     if let Some(content) = input.get("content").and_then(Value::as_str) {
         return Some(content.to_owned());
     }
+    if let (Harness::Antigravity, Some(content)) =
+        (harness, input.get("Content").and_then(Value::as_str))
+    {
+        let appending = input
+            .get("Append")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        return Some(if appending {
+            format!("{on_disk}{content}")
+        } else {
+            content.to_owned()
+        });
+    }
 
-    match (harness, event.get("tool_name").and_then(Value::as_str)) {
+    match (harness, tool) {
         (Harness::ClaudeCode, Some("Edit")) => apply(
             on_disk,
             input.get("old_string")?.as_str()?,
@@ -263,6 +324,14 @@ pub fn pending(harness: Harness, payload: &str, on_disk: &str) -> Option<String>
                 .get("allow_multiple")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+        ),
+        // `Target` replaced by `Replacement`, the first occurrence: the docs
+        // document no flag for more.
+        (Harness::Antigravity, Some("edit_file")) => apply(
+            on_disk,
+            input.get("Target")?.as_str()?,
+            input.get("Replacement")?.as_str()?,
+            false,
         ),
         // A tool whose replacement this does not know how to replay. Guessing
         // would answer about a file the write never produces.
@@ -302,6 +371,12 @@ fn apply(text: &str, old: &str, new: &str, all: bool) -> Option<String> {
 pub fn respond(harness: Harness, decision: &Decision) -> String {
     let response = match (harness, decision) {
         (_, Decision::Allow) => json!({}),
+        // Antigravity has no `systemMessage` for a tool event; `reason` beside an
+        // allowing decision is shown, and lets the call through.
+        (Harness::Antigravity, Decision::Note(message)) => json!({
+            "decision": "allow",
+            "reason": message,
+        }),
         (_, Decision::Note(message)) => json!({ "systemMessage": message }),
         (Harness::ClaudeCode, Decision::Deny(reason)) => json!({
             "hookSpecificOutput": {
@@ -310,7 +385,7 @@ pub fn respond(harness: Harness, decision: &Decision) -> String {
             },
             "systemMessage": reason,
         }),
-        (Harness::GeminiCli, Decision::Deny(reason)) => json!({
+        (Harness::GeminiCli | Harness::Antigravity, Decision::Deny(reason)) => json!({
             "decision": "deny",
             "reason": reason,
         }),
@@ -338,6 +413,9 @@ pub fn respond(harness: Harness, decision: &Decision) -> String {
 /// turn, and documents no `hookEventName` beside it, so none is sent.
 #[must_use]
 pub fn session(harness: Harness, context: Option<&str>, problem: Option<&str>) -> String {
+    if harness == Harness::Antigravity {
+        return antigravity_session(context, problem);
+    }
     let mut response = json!({});
 
     if let (Some(context), Some(object)) = (context, response.as_object_mut()) {
@@ -346,7 +424,7 @@ pub fn session(harness: Harness, context: Option<&str>, problem: Option<&str>) -
                 "hookEventName": harness.protocol().session,
                 "additionalContext": context,
             }),
-            Harness::GeminiCli => json!({ "additionalContext": context }),
+            Harness::GeminiCli | Harness::Antigravity => json!({ "additionalContext": context }),
         };
         object.insert("hookSpecificOutput".to_owned(), output);
     }
@@ -361,6 +439,26 @@ pub fn session(harness: Harness, context: Option<&str>, problem: Option<&str>) -
     }
 
     format!("{response}\n")
+}
+
+/// A session's context in Antigravity's shape: steps injected into the
+/// conversation, each a `systemMessage`. It has no channel to the user alone,
+/// so a configuration it cannot read is said in a step too.
+fn antigravity_session(context: Option<&str>, problem: Option<&str>) -> String {
+    let steps: Vec<Value> = [
+        context.map(str::to_owned),
+        problem
+            .map(|problem| format!("archwarden did not put its rules in this session: {problem}.")),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|text| json!({ "systemMessage": { "systemMessage": text } }))
+    .collect();
+
+    if steps.is_empty() {
+        return "{}\n".to_owned();
+    }
+    format!("{}\n", json!({ "injectSteps": steps }))
 }
 
 /// What a write is still short of, when the write itself is fine.
@@ -915,7 +1013,7 @@ mod tests {
     #[test]
     fn the_target_is_read_from_the_payload() {
         assert_eq!(
-            target(WRITE),
+            target(Harness::ClaudeCode, WRITE),
             Target::Path("/repo/src/user/create-client.use-case.ts".to_owned())
         );
     }
@@ -933,7 +1031,11 @@ mod tests {
             r#"{"tool_name":"Write"}"#,
             r#"{"tool_input":{"file_path":42}}"#,
         ] {
-            assert_eq!(target(payload), Target::NoFile, "{payload}");
+            assert_eq!(
+                target(Harness::ClaudeCode, payload),
+                Target::NoFile,
+                "{payload}"
+            );
         }
     }
 
@@ -946,7 +1048,11 @@ mod tests {
     #[test]
     fn an_unreadable_payload_is_not_the_same_as_nothing_to_do() {
         for payload in ["not json at all", "", "[1, 2, 3]", "\"a string\""] {
-            assert_eq!(target(payload), Target::Unreadable, "{payload}");
+            assert_eq!(
+                target(Harness::ClaudeCode, payload),
+                Target::Unreadable,
+                "{payload}"
+            );
         }
     }
 
@@ -1360,7 +1466,10 @@ mod gemini_tests {
     /// The path is where Claude Code keeps it too.
     #[test]
     fn the_target_is_read_from_a_gemini_payload() {
-        assert_eq!(target(WRITE), Target::Path("/repo/src/a.ts".to_owned()));
+        assert_eq!(
+            target(GEMINI, WRITE),
+            Target::Path("/repo/src/a.ts".to_owned())
+        );
     }
 
     /// `write_file` carries the whole document.
@@ -1453,5 +1562,141 @@ mod gemini_tests {
                 .is_some_and(|message| message.contains("no config")),
             "{broken}"
         );
+    }
+}
+
+#[cfg(test)]
+mod antigravity_tests {
+    use super::{Decision, Event, Target, event, pending, respond, session, target};
+    use crate::command::Harness;
+    use serde_json::Value;
+
+    const AGY: Harness = Harness::Antigravity;
+
+    /// A `PreToolUse` payload in the shape Antigravity CLI 1.6.1 sent: camelCase,
+    /// the tool under `toolCall`, its arguments capitalised.
+    const WRITE: &str = r#"{"artifactDirectoryPath":"/tmp/a","conversationId":"c",
+        "cwd":"/repo","hookEventName":"PreToolUse","lastUserInput":"make it",
+        "modelName":"m","rootConversationId":"c","stepIdx":3,
+        "toolCall":{"id":"call_1","name":"write_file",
+            "args":{"Path":"/repo/src/a.ts","Content":"export const A = 1;","Overwrite":true}},
+        "transcriptPath":"/tmp/t","workspacePaths":["/repo"]}"#;
+
+    /// The event is under `hookEventName`, with Claude Code's names for it.
+    #[test]
+    fn antigravity_events_are_read_from_its_own_field() {
+        assert_eq!(event(AGY, WRITE), Event::PreToolUse);
+        assert_eq!(
+            event(AGY, r#"{"hookEventName":"SessionStart"}"#),
+            Event::SessionStart
+        );
+        assert_eq!(event(AGY, r#"{"hookEventName":"Stop"}"#), Event::Stop);
+        assert_eq!(
+            event(AGY, r#"{"hookEventName":"PostToolUse"}"#),
+            Event::Other,
+            "an event it does not answer"
+        );
+        assert_eq!(
+            event(AGY, r#"{"hook_event_name":"SessionStart"}"#),
+            Event::PreToolUse,
+            "another harness's field is not this one's: absent means a write"
+        );
+    }
+
+    /// The path is `toolCall.args.Path`.
+    #[test]
+    fn the_target_is_read_from_an_antigravity_payload() {
+        assert_eq!(
+            target(AGY, WRITE),
+            Target::Path("/repo/src/a.ts".to_owned())
+        );
+        assert_eq!(
+            target(
+                AGY,
+                r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"ls"}}}"#
+            ),
+            Target::NoFile
+        );
+        assert_eq!(target(AGY, "[]"), Target::Unreadable);
+    }
+
+    /// `write_file` carries the document, and with `Append` it carries what goes
+    /// after the file that is there.
+    #[test]
+    fn an_antigravity_write_carries_or_appends_its_content() {
+        assert_eq!(
+            pending(AGY, WRITE, "irrelevant"),
+            Some("export const A = 1;".to_owned())
+        );
+
+        let append = r#"{"toolCall":{"name":"write_file",
+            "args":{"Path":"/repo/a.ts","Content":"b","Append":true}}}"#;
+        assert_eq!(pending(AGY, append, "a"), Some("ab".to_owned()));
+    }
+
+    /// `edit_file` replaces `Target` with `Replacement`, once, and an edit whose
+    /// target is not there writes nothing.
+    #[test]
+    fn an_antigravity_edit_is_applied_once_to_what_is_there() {
+        let edit = r#"{"toolCall":{"name":"edit_file",
+            "args":{"Path":"/repo/a.ts","Target":"a","Replacement":"b"}}}"#;
+
+        assert_eq!(pending(AGY, edit, "a-a"), Some("b-a".to_owned()));
+        assert_eq!(pending(AGY, edit, "nothing to find"), None);
+    }
+
+    /// Another harness's argument names are not replayed under this dialect.
+    #[test]
+    fn arguments_named_by_another_harness_are_not_replayed() {
+        let claude_style = r#"{"toolCall":{"name":"edit_file",
+            "args":{"file_path":"/repo/a.ts","old_string":"a","new_string":"b"}}}"#;
+        assert_eq!(pending(AGY, claude_style, "a"), None);
+        assert_eq!(pending(Harness::ClaudeCode, WRITE, "x"), None);
+    }
+
+    /// A refusal is `decision: "deny"` with the reason; a note lets the call
+    /// through with the reason shown; nothing to say is an empty object.
+    #[test]
+    fn antigravity_decisions_are_rendered_in_its_shape() {
+        let denied: Value =
+            serde_json::from_str(&respond(AGY, &Decision::Deny("nope".to_owned()))).expect("JSON");
+        assert_eq!(
+            denied,
+            serde_json::json!({"decision": "deny", "reason": "nope"})
+        );
+
+        let noted: Value =
+            serde_json::from_str(&respond(AGY, &Decision::Note("careful".to_owned())))
+                .expect("JSON");
+        assert_eq!(
+            noted,
+            serde_json::json!({"decision": "allow", "reason": "careful"})
+        );
+
+        assert_eq!(respond(AGY, &Decision::Allow), "{}\n");
+    }
+
+    /// The rules reach the session as an injected step, and so does a config
+    /// that could not be read, since Antigravity has no channel to the user alone.
+    #[test]
+    fn an_antigravity_session_is_given_steps() {
+        let told: Value =
+            serde_json::from_str(&session(AGY, Some("the rules"), None)).expect("JSON");
+        assert_eq!(
+            told,
+            serde_json::json!({"injectSteps": [{"systemMessage": {"systemMessage": "the rules"}}]})
+        );
+
+        let broken: Value =
+            serde_json::from_str(&session(AGY, None, Some("no config"))).expect("JSON");
+        let step = broken["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            step.contains("did not put its rules") && step.contains("no config"),
+            "{broken}"
+        );
+
+        assert_eq!(session(AGY, None, None), "{}\n");
     }
 }

@@ -1314,6 +1314,62 @@ fn the_gemini_hook_refuses_a_write_and_lets_the_fix_through() {
         .stdout("{}\n");
 }
 
+/// Antigravity CLI, through the binary, with the payload shape 1.6.1 sends: the
+/// write breaking the rule is refused with the fix in `reason`, and an
+/// `edit_file` that fixes the file on disk goes through.
+#[test]
+fn the_antigravity_hook_refuses_a_write_and_lets_the_fix_through() {
+    let dir = repo(&[
+        (
+            "arch.config.json",
+            r#"{"version":0,"rules":[
+                {"type":"naming","id":"usecase-name","level":"error",
+                 "roots":["src/*"],
+                 "file_pattern":"^(?<n>[a-z0-9-]+)\\.use-case\\.ts$",
+                 "must_export":{"kind":["function"],"name":"{{pascal(n)}}"}}]}"#,
+        ),
+        ("src/user/other.ts", "export const a = 1;\n"),
+    ]);
+    let target = dir.path().join("src/user/create-client.use-case.ts");
+    let target = target.to_str().expect("utf-8");
+    let cwd = dir.path().to_str().expect("utf-8");
+
+    let refused = archwarden()
+        .current_dir(dir.path())
+        .args(["hook", "antigravity"])
+        .write_stdin(format!(
+            r#"{{"hookEventName":"PreToolUse","cwd":"{cwd}","workspacePaths":["{cwd}"],
+               "toolCall":{{"id":"call_1","name":"write_file",
+               "args":{{"Path":"{target}","Content":"export function makeClient() {{}}","Overwrite":true}}}}}}"#
+        ))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let refused: serde_json::Value = serde_json::from_slice(&refused).expect("JSON");
+    assert_eq!(refused["decision"], "deny", "{refused}");
+    assert!(
+        refused["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("CreateClient")),
+        "{refused}"
+    );
+
+    std::fs::write(target, "export function makeClient() {}\n").expect("write");
+    archwarden()
+        .current_dir(dir.path())
+        .args(["hook", "antigravity"])
+        .write_stdin(format!(
+            r#"{{"hookEventName":"PreToolUse","cwd":"{cwd}",
+               "toolCall":{{"id":"call_2","name":"edit_file",
+               "args":{{"Path":"{target}","Target":"makeClient","Replacement":"CreateClient"}}}}}}"#
+        ))
+        .assert()
+        .success()
+        .stdout("{}\n");
+}
+
 /// The end of a Gemini turn is `AfterAgent`, and what landed is reported as a
 /// note -- never `decision: "deny"`, which would make Gemini CLI retry the turn.
 #[test]
@@ -4265,6 +4321,66 @@ fn install_hooks_wires_gemini_cli_in_its_settings() {
     );
 }
 
+/// `install-hooks --antigravity` writes its two files, says it installs no
+/// end-of-turn hook and why, is idempotent, and removes what it wrote.
+#[test]
+fn install_hooks_wires_antigravity_in_its_own_files() {
+    let dir = repo(&[("arch.config.json", r#"{"version":0,"rules":[]}"#)]);
+    let hooks = dir.path().join(".agents/hooks.json");
+    let mcp = dir.path().join(".agents/mcp_config.json");
+
+    archwarden()
+        .current_dir(dir.path())
+        .args(["install-hooks", "--antigravity"])
+        .assert()
+        .success()
+        .stdout(contains("\n  archwarden hook antigravity\n"))
+        .stdout(contains("does not install one"))
+        .stdout(contains("\n  archwarden mcp\n"))
+        .stdout(contains("take effect"));
+
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hooks).expect("read")).expect("JSON");
+    assert_eq!(
+        written["archwarden"]["PreToolUse"][0]["matcher"],
+        "write_file|edit_file"
+    );
+    assert!(written["archwarden"].get("Stop").is_none());
+    let servers: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&mcp).expect("read")).expect("JSON");
+    assert_eq!(servers["mcpServers"]["archwarden"]["args"][0], "mcp");
+
+    archwarden()
+        .current_dir(dir.path())
+        .args(["install-hooks", "--antigravity"])
+        .assert()
+        .success()
+        .stdout(contains("already in"))
+        .stdout(contains("take effect").not());
+
+    // Only the server missing: it alone is installed, and the next session it
+    // needs is said.
+    std::fs::remove_file(&mcp).expect("take the server out");
+    archwarden()
+        .current_dir(dir.path())
+        .args(["install-hooks", "--antigravity"])
+        .assert()
+        .success()
+        .stdout(contains("the pre-write hook is already in"))
+        .stdout(contains("installed the MCP server in"))
+        .stdout(contains("take effect"));
+
+    archwarden()
+        .current_dir(dir.path())
+        .args(["install-hooks", "--antigravity", "--remove"])
+        .assert()
+        .success()
+        .stdout(contains("removed the pre-write hook from"))
+        .stdout(contains("removed the MCP server from"));
+    let left = std::fs::read_to_string(&hooks).expect("read");
+    assert!(!left.contains("archwarden"), "{left}");
+}
+
 /// Both harnesses in one run, each in its own files.
 #[test]
 fn install_hooks_wires_both_harnesses_at_once() {
@@ -4296,7 +4412,8 @@ fn install_hooks_without_a_harness_names_the_harnesses() {
         .assert()
         .code(2)
         .stderr(contains("--claude-code"))
-        .stderr(contains("--gemini-cli"));
+        .stderr(contains("--gemini-cli"))
+        .stderr(contains("--antigravity"));
 }
 
 #[test]

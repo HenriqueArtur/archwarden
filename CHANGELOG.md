@@ -19,6 +19,17 @@ saying so.
 
 ### Added
 
+- **Antigravity CLI.** `install-hooks --antigravity` writes a hook named
+  `archwarden` into `.agents/hooks.json`, under `PreToolUse` for `write_file` and
+  `edit_file` and under `SessionStart`, and the MCP server into
+  `.agents/mcp_config.json`; Antigravity reads `AGENTS.md` on its own.
+  `archwarden hook antigravity` reads its camelCase payload and answers in its
+  shapes: `decision: "deny"` with the `reason`, and the module map as
+  `injectSteps`. **No end-of-turn hook**: Antigravity's `Stop` can only send the
+  agent back to work, and archwarden's end of turn is a report (decision 44). Run
+  `check` for what only a group of files can show. Checked against Antigravity
+  CLI 1.6.1: a write breaking a `naming` rule was refused and the agent wrote the
+  file the rule wanted.
 - **Gemini CLI.** `install-hooks --gemini-cli` wires archwarden into
   `.gemini/settings.json`: the pre-write hook under `BeforeTool` for
   `write_file` and `replace`, the end-of-turn report under `AfterAgent`, the

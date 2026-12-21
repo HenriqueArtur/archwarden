@@ -320,6 +320,12 @@ pub enum Command {
         #[arg(long)]
         gemini_cli: bool,
 
+        /// Install for Antigravity CLI: hooks in `.agents/hooks.json`, the MCP
+        /// server in `.agents/mcp_config.json`. Antigravity reads `AGENTS.md`
+        /// on its own.
+        #[arg(long)]
+        antigravity: bool,
+
         /// Take the hook back out instead of putting it in.
         #[arg(long)]
         remove: bool,
@@ -638,6 +644,8 @@ pub enum Harness {
     ClaudeCode,
     /// Gemini CLI's `BeforeTool` protocol.
     GeminiCli,
+    /// Antigravity CLI's `PreToolUse` protocol.
+    Antigravity,
 }
 
 /// Whether `impact` is asking or doing.

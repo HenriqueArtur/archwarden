@@ -274,6 +274,69 @@ pub fn remove_mcp(config: Option<&str>, file: &str) -> Result<(String, Outcome),
     Ok((written(config, &root, "mcpServers"), Outcome::Removed))
 }
 
+/// Where Antigravity reads a workspace's MCP servers from.
+pub const ANTIGRAVITY_MCP_CONFIG: &str = ".agents/mcp_config.json";
+
+/// The name archwarden's hook goes under in Antigravity's `hooks.json`, and what
+/// it is recognised by.
+///
+/// Antigravity names each hook at the top of the file, with its events under
+/// the name, so the entry is ours by its key rather than by its command -- and a
+/// user who changed the command or a timeout keeps the edit through a reinstall.
+pub const ANTIGRAVITY_HOOK: &str = "archwarden";
+
+/// Adds archwarden's hook to Antigravity's `hooks.json`, or reports it was
+/// already there.
+///
+/// Two events, not three. `PreToolUse` matched to the tools that write, and
+/// `SessionStart`, whose handlers sit directly under the event with no matcher.
+/// No `Stop`: Antigravity's can only send the agent back to work, and this
+/// reports at the end of a turn rather than keeping the agent going. Decision 44.
+///
+/// # Errors
+/// A message naming the problem, when the file is not a JSON object.
+pub fn install_antigravity(
+    settings: Option<&str>,
+    command: &str,
+) -> Result<(String, Outcome), String> {
+    let protocol = crate::command::Harness::Antigravity.protocol();
+    let mut root = parse_as(settings, protocol.settings)?;
+    if root.contains_key(ANTIGRAVITY_HOOK) {
+        return Ok((
+            settings.map_or_else(|| render(&root), str::to_owned),
+            Outcome::AlreadyInstalled,
+        ));
+    }
+    let handler = json!({ "type": "command", "command": command });
+    root.insert(
+        ANTIGRAVITY_HOOK.to_owned(),
+        json!({
+            protocol.before_write: [{ "matcher": protocol.writers, "hooks": [handler.clone()] }],
+            protocol.session: [handler],
+        }),
+    );
+    Ok((
+        written(settings, &root, ANTIGRAVITY_HOOK),
+        Outcome::Installed,
+    ))
+}
+
+/// Takes archwarden's hook back out of Antigravity's `hooks.json`.
+///
+/// # Errors
+/// A message naming the problem, when the file is not a JSON object.
+pub fn remove_antigravity(settings: Option<&str>) -> Result<(String, Outcome), String> {
+    let protocol = crate::command::Harness::Antigravity.protocol();
+    let mut root = parse_as(settings, protocol.settings)?;
+    if root.remove(ANTIGRAVITY_HOOK).is_none() {
+        return Ok((
+            settings.map_or_else(|| render(&root), str::to_owned),
+            Outcome::NotInstalled,
+        ));
+    }
+    Ok((written(settings, &root, ANTIGRAVITY_HOOK), Outcome::Removed))
+}
+
 /// The file archwarden's agent instructions are in, and that a harness has to
 /// be told to read.
 pub const AGENTS_FILE: &str = "AGENTS.md";
@@ -1639,5 +1702,62 @@ mod compact_documents {
             serde_json::from_str::<serde_json::Value>(&text).expect("valid JSON"),
             serde_json::json!({"theme": "Default"})
         );
+    }
+}
+
+#[cfg(test)]
+mod antigravity_tests {
+    use super::{ANTIGRAVITY_HOOK, Outcome, install_antigravity, remove_antigravity};
+    use serde_json::{Value, json};
+
+    fn parsed(text: &str) -> Value {
+        serde_json::from_str(text).expect("valid JSON")
+    }
+
+    /// One named hook, two events: the write one matched to the tools that write,
+    /// the session one with its handler directly under the event. No `Stop`.
+    #[test]
+    fn antigravity_gets_a_named_hook_with_two_events() {
+        let (written, outcome) =
+            install_antigravity(None, "archwarden hook antigravity").expect("installs");
+        let hook = &parsed(&written)[ANTIGRAVITY_HOOK];
+
+        assert_eq!(outcome, Outcome::Installed);
+        assert_eq!(hook["PreToolUse"][0]["matcher"], "write_file|edit_file");
+        assert_eq!(
+            hook["PreToolUse"][0]["hooks"][0],
+            json!({"type": "command", "command": "archwarden hook antigravity"})
+        );
+        assert_eq!(
+            hook["SessionStart"][0],
+            json!({"type": "command", "command": "archwarden hook antigravity"})
+        );
+        assert!(hook.get("Stop").is_none(), "decision 44");
+    }
+
+    /// Ours by its name: a hook already under it is left as the user has it, and
+    /// somebody else's hook beside it survives installing and removing.
+    #[test]
+    fn antigravitys_hook_is_recognised_by_name_and_others_survive() {
+        let theirs = r#"{"lint":{"PostToolUse":[{"matcher":"run_command","hooks":[{"type":"command","command":"./lint.sh"}]}]}}"#;
+
+        let (with_ours, outcome) =
+            install_antigravity(Some(theirs), "archwarden hook antigravity").expect("installs");
+        assert_eq!(outcome, Outcome::Installed);
+        assert_eq!(parsed(&with_ours)["lint"], parsed(theirs)["lint"]);
+
+        let edited = with_ours.replace("archwarden hook antigravity", "./wrapper.sh");
+        let (again, outcome) =
+            install_antigravity(Some(&edited), "archwarden hook antigravity").expect("installs");
+        assert_eq!(outcome, Outcome::AlreadyInstalled);
+        assert_eq!(again, edited, "the user's edit is kept");
+
+        let (gone, outcome) = remove_antigravity(Some(&with_ours)).expect("removes");
+        assert_eq!(outcome, Outcome::Removed);
+        assert_eq!(parsed(&gone), parsed(theirs));
+
+        let (unchanged, outcome) = remove_antigravity(Some(theirs)).expect("removes");
+        assert_eq!(outcome, Outcome::NotInstalled);
+        assert_eq!(unchanged, theirs);
     }
 }

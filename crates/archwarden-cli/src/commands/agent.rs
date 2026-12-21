@@ -40,7 +40,7 @@ pub(crate) fn install_hooks(
     if harnesses.is_empty() {
         let _ = writeln!(
             output.err,
-            "say which harness: `--claude-code`, `--gemini-cli`, or both"
+            "say which harness: `--claude-code`, `--gemini-cli`, `--antigravity`, or more than one"
         );
         return Exit::ConfigProblem;
     }
@@ -51,6 +51,7 @@ pub(crate) fn install_hooks(
         let wired = match harness {
             Harness::ClaudeCode => claude_code(remove, working_directory, &invocation, output),
             Harness::GeminiCli => gemini_cli(remove, working_directory, &invocation, output),
+            Harness::Antigravity => antigravity(remove, working_directory, &invocation, output),
         };
         match wired {
             Ok(installed) => changed |= installed,
@@ -228,6 +229,64 @@ fn gemini_cli(
     }
 
     Ok(hooks == Outcome::Installed || mcp == Outcome::Installed)
+}
+
+/// Antigravity CLI: the hook in `.agents/hooks.json`, the MCP server in
+/// `.agents/mcp_config.json`. Says whether anything was installed.
+///
+/// No context file to name: Antigravity reads `AGENTS.md` in a workspace on its
+/// own. And no end-of-turn hook, which is said, because a user comparing this
+/// with the other harnesses would otherwise read the absence as a bug.
+fn antigravity(
+    remove: bool,
+    working_directory: &Utf8Path,
+    invocation: &str,
+    output: &mut Output<'_>,
+) -> Result<bool, Exit> {
+    let protocol = Harness::Antigravity.protocol();
+    let settings = working_directory.join(protocol.settings);
+    let command = crate::hooks::hook_command(working_directory, protocol);
+
+    let hooks = {
+        let current = std::fs::read_to_string(&settings).ok();
+        let edited = if remove {
+            crate::hooks::remove_antigravity(current.as_deref())
+        } else {
+            crate::hooks::install_antigravity(current.as_deref(), &command)
+        };
+        apply(&settings, edited, output)?
+    };
+
+    let mcp_config = working_directory.join(crate::hooks::ANTIGRAVITY_MCP_CONFIG);
+    let mcp = {
+        let current = std::fs::read_to_string(&mcp_config).ok();
+        let edited = if remove {
+            crate::hooks::remove_mcp(current.as_deref(), crate::hooks::ANTIGRAVITY_MCP_CONFIG)
+        } else {
+            crate::hooks::install_mcp(
+                current.as_deref(),
+                crate::hooks::ANTIGRAVITY_MCP_CONFIG,
+                invocation,
+            )
+        };
+        apply(&mcp_config, edited, output)?
+    };
+
+    let _ = writeln!(output.out, "{}", describe_outcome(hooks, &settings));
+    if hooks == crate::hooks::Outcome::Installed {
+        let _ = writeln!(output.out, "  {command}");
+        let _ = writeln!(
+            output.out,
+            "  before a write and at session start; Antigravity's end-of-turn hook can \
+             only send the agent back to work, so archwarden does not install one"
+        );
+    }
+    let _ = writeln!(output.out, "{}", describe_mcp_outcome(mcp, &mcp_config));
+    if mcp == crate::hooks::Outcome::Installed {
+        let _ = writeln!(output.out, "  {invocation} mcp");
+    }
+
+    Ok(hooks == crate::hooks::Outcome::Installed || mcp == crate::hooks::Outcome::Installed)
 }
 
 /// Says where the installed command has to be runnable from, and when that is
