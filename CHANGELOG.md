@@ -17,6 +17,13 @@ saying so.
 
 ## [Unreleased]
 
+## [0.39.0] — 2026-12-21
+
+**Two more harnesses, and nothing an existing config reports changes.**
+Gemini CLI and Antigravity CLI get the pre-write hook and the MCP server that
+Claude Code has, each in its own dialect, from one judgement (decisions 43 and
+44). Both were checked against the real CLI, on Vertex AI.
+
 ### Added
 
 - **Antigravity CLI.** `install-hooks --antigravity` writes a hook named
@@ -3354,7 +3361,8 @@ the second towards reporting less.
 
 ---
 
-[Unreleased]: https://github.com/HenriqueArtur/archwarden/compare/v0.38.0...HEAD
+[Unreleased]: https://github.com/HenriqueArtur/archwarden/compare/v0.39.0...HEAD
+[0.39.0]: https://github.com/HenriqueArtur/archwarden/compare/v0.38.0...v0.39.0
 [0.38.0]: https://github.com/HenriqueArtur/archwarden/compare/v0.37.0...v0.38.0
 [0.37.0]: https://github.com/HenriqueArtur/archwarden/compare/v0.36.0...v0.37.0
 [0.36.0]: https://github.com/HenriqueArtur/archwarden/compare/v0.35.0...v0.36.0
