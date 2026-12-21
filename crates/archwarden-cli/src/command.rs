@@ -310,9 +310,15 @@ pub enum Command {
 
     /// Wire archwarden into a harness as a pre-write hook.
     InstallHooks {
-        /// Install for Claude Code, in `.claude/settings.json`.
+        /// Install for Claude Code: hooks in `.claude/settings.json`, the MCP
+        /// server in `.mcp.json`.
         #[arg(long)]
         claude_code: bool,
+
+        /// Install for Gemini CLI: hooks, the MCP server and `AGENTS.md` as a
+        /// context file, all in `.gemini/settings.json`.
+        #[arg(long)]
+        gemini_cli: bool,
 
         /// Take the hook back out instead of putting it in.
         #[arg(long)]
@@ -630,6 +636,8 @@ impl LevelFilter {
 pub enum Harness {
     /// Claude Code's `PreToolUse` protocol.
     ClaudeCode,
+    /// Gemini CLI's `BeforeTool` protocol.
+    GeminiCli,
 }
 
 /// Whether `impact` is asking or doing.

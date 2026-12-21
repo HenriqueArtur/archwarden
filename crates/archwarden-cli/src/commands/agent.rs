@@ -2,7 +2,7 @@
 
 use camino::Utf8Path;
 
-use crate::command::{Location, Output};
+use crate::command::{Harness, Location, Output};
 use crate::commands::{check::walked, query::prepare};
 use crate::{exit::Exit, report::Format};
 
@@ -30,76 +30,39 @@ pub(crate) fn mcp(working_directory: &Utf8Path, output: &mut Output<'_>) -> Exit
     }
 }
 
-/// Wires archwarden into a harness, or takes it back out.
+/// Wires archwarden into the harnesses named, or takes it back out.
 pub(crate) fn install_hooks(
-    claude_code: bool,
+    harnesses: &[Harness],
     remove: bool,
     working_directory: &Utf8Path,
     output: &mut Output<'_>,
 ) -> Exit {
-    if !claude_code {
+    if harnesses.is_empty() {
         let _ = writeln!(
             output.err,
-            "say which harness: `--claude-code` is the only one so far"
+            "say which harness: `--claude-code`, `--gemini-cli`, or both"
         );
         return Exit::ConfigProblem;
     }
 
-    let settings = working_directory.join(crate::hooks::CLAUDE_SETTINGS);
-    let command = crate::hooks::hook_command(working_directory);
-
-    let hooks = {
-        let current = std::fs::read_to_string(&settings).ok();
-        let edited = if remove {
-            crate::hooks::remove(current.as_deref())
-        } else {
-            crate::hooks::install(current.as_deref(), &command)
-        };
-        match apply(&settings, edited, output) {
-            Ok(outcome) => outcome,
-            Err(exit) => return exit,
-        }
-    };
-
-    // The second file, decided on its own. Sharing a flag would let a
-    // half-installed project report "already installed" and never gain the
-    // server -- the same defect `install` avoids by deciding each event
-    // separately.
-    let mcp_config = working_directory.join(crate::hooks::MCP_CONFIG);
     let invocation = crate::hooks::invocation(working_directory);
-    let mcp = {
-        let current = std::fs::read_to_string(&mcp_config).ok();
-        let edited = if remove {
-            crate::hooks::remove_mcp(current.as_deref())
-        } else {
-            crate::hooks::install_mcp(current.as_deref(), &invocation)
+    let mut changed = false;
+    for harness in harnesses {
+        let wired = match harness {
+            Harness::ClaudeCode => claude_code(remove, working_directory, &invocation, output),
+            Harness::GeminiCli => gemini_cli(remove, working_directory, &invocation, output),
         };
-        match apply(&mcp_config, edited, output) {
-            Ok(outcome) => outcome,
+        match wired {
+            Ok(installed) => changed |= installed,
             Err(exit) => return exit,
         }
-    };
-
-    let _ = writeln!(output.out, "{}", describe_outcome(hooks, &settings));
-    // Naming the command is the point: a hook that resolves to nothing fails
-    // silently, at someone else's next write rather than here. Only on the
-    // way in — after a removal there is no command to name.
-    if hooks == crate::hooks::Outcome::Installed {
-        let _ = writeln!(output.out, "  {command}");
-    }
-
-    let _ = writeln!(output.out, "{}", describe_mcp_outcome(mcp, &mcp_config));
-    if mcp == crate::hooks::Outcome::Installed {
-        let _ = writeln!(output.out, "  {invocation} mcp");
     }
 
     // Hooks are read when a session starts, so a project that just gained one
     // has not gained it for the session that ran this. Said out loud because
     // the alternative is a user testing it, seeing nothing, and concluding the
     // installer lied.
-    if !remove
-        && (hooks == crate::hooks::Outcome::Installed || mcp == crate::hooks::Outcome::Installed)
-    {
+    if !remove && changed {
         let _ = writeln!(
             output.out,
             "\nBoth take effect in the next session: hooks and MCP servers are read at startup."
@@ -115,6 +78,156 @@ pub(crate) fn install_hooks(
     }
 
     Exit::Clean
+}
+
+/// Claude Code: hooks in its settings, the MCP server in `.mcp.json`. Says
+/// whether anything was installed.
+fn claude_code(
+    remove: bool,
+    working_directory: &Utf8Path,
+    invocation: &str,
+    output: &mut Output<'_>,
+) -> Result<bool, Exit> {
+    let protocol = Harness::ClaudeCode.protocol();
+    let settings = working_directory.join(protocol.settings);
+    let command = crate::hooks::hook_command(working_directory, protocol);
+
+    let hooks = {
+        let current = std::fs::read_to_string(&settings).ok();
+        let edited = if remove {
+            crate::hooks::remove(protocol, current.as_deref())
+        } else {
+            crate::hooks::install(protocol, current.as_deref(), &command)
+        };
+        apply(&settings, edited, output)?
+    };
+
+    // The second file, decided on its own. Sharing a flag would let a
+    // half-installed project report "already installed" and never gain the
+    // server -- the same defect `install` avoids by deciding each event
+    // separately.
+    let mcp_config = working_directory.join(crate::hooks::MCP_CONFIG);
+    let mcp = {
+        let current = std::fs::read_to_string(&mcp_config).ok();
+        let edited = if remove {
+            crate::hooks::remove_mcp(current.as_deref(), crate::hooks::MCP_CONFIG)
+        } else {
+            crate::hooks::install_mcp(current.as_deref(), crate::hooks::MCP_CONFIG, invocation)
+        };
+        apply(&mcp_config, edited, output)?
+    };
+
+    let _ = writeln!(output.out, "{}", describe_outcome(hooks, &settings));
+    // Naming the command is the point: a hook that resolves to nothing fails
+    // silently, at someone else's next write rather than here. Only on the
+    // way in — after a removal there is no command to name.
+    if hooks == crate::hooks::Outcome::Installed {
+        let _ = writeln!(output.out, "  {command}");
+    }
+    let _ = writeln!(output.out, "{}", describe_mcp_outcome(mcp, &mcp_config));
+    if mcp == crate::hooks::Outcome::Installed {
+        let _ = writeln!(output.out, "  {invocation} mcp");
+    }
+
+    Ok(hooks == crate::hooks::Outcome::Installed || mcp == crate::hooks::Outcome::Installed)
+}
+
+/// Gemini CLI: hooks, the MCP server and `AGENTS.md` as a context file, all in
+/// `.gemini/settings.json`. Says whether anything was installed.
+///
+/// One file, edited three times in memory and written once, so a failure in
+/// the third edit leaves the file as it was rather than two-thirds installed.
+/// Each edit is still decided on its own, for the reason the two files of
+/// Claude Code are.
+///
+/// `context.fileName` is left alone on removal: `AGENTS.md` in it may be there
+/// for the project's own reasons, and an uninstaller that took a name out of a
+/// list it did not start would be editing a decision that is not its own.
+fn gemini_cli(
+    remove: bool,
+    working_directory: &Utf8Path,
+    invocation: &str,
+    output: &mut Output<'_>,
+) -> Result<bool, Exit> {
+    use crate::hooks::Outcome;
+
+    let protocol = Harness::GeminiCli.protocol();
+    let settings = working_directory.join(protocol.settings);
+    let command = crate::hooks::hook_command(working_directory, protocol);
+    let current = std::fs::read_to_string(&settings).ok();
+
+    let edited = (|| {
+        let (text, hooks) = if remove {
+            crate::hooks::remove(protocol, current.as_deref())?
+        } else {
+            crate::hooks::install(protocol, current.as_deref(), &command)?
+        };
+        let (text, mcp) = if remove {
+            crate::hooks::remove_mcp(Some(&text), protocol.settings)?
+        } else {
+            crate::hooks::install_mcp(Some(&text), protocol.settings, invocation)?
+        };
+        let (text, context) = if remove {
+            (text, None)
+        } else {
+            let (text, context) = crate::hooks::install_context(Some(&text), protocol.settings)?;
+            (text, Some(context))
+        };
+        Ok::<_, String>((text, hooks, mcp, context))
+    })();
+    let (text, hooks, mcp, context) = match edited {
+        Ok(edited) => edited,
+        Err(message) => {
+            let _ = writeln!(output.err, "{message}");
+            return Err(Exit::ConfigProblem);
+        }
+    };
+
+    let touched = [Some(hooks), Some(mcp), context]
+        .into_iter()
+        .flatten()
+        .any(|outcome| matches!(outcome, Outcome::Installed | Outcome::Removed));
+    let whole = match (touched, remove) {
+        (true, false) => Outcome::Installed,
+        (true, true) => Outcome::Removed,
+        (false, false) => Outcome::AlreadyInstalled,
+        (false, true) => Outcome::NotInstalled,
+    };
+    apply(&settings, Ok((text, whole)), output)?;
+
+    let _ = writeln!(output.out, "{}", describe_outcome(hooks, &settings));
+    if hooks == Outcome::Installed {
+        let _ = writeln!(output.out, "  {command}");
+    }
+    let _ = writeln!(output.out, "{}", describe_mcp_outcome(mcp, &settings));
+    if mcp == Outcome::Installed {
+        let _ = writeln!(output.out, "  {invocation} mcp");
+    }
+    match context {
+        Some(Outcome::Installed) => {
+            let _ = writeln!(
+                output.out,
+                "added {} to context.fileName in {settings}, so Gemini CLI reads it",
+                crate::hooks::AGENTS_FILE
+            );
+        }
+        Some(_) => {
+            let _ = writeln!(
+                output.out,
+                "{} is already in context.fileName in {settings}",
+                crate::hooks::AGENTS_FILE
+            );
+        }
+        None => {
+            let _ = writeln!(
+                output.out,
+                "left context.fileName in {settings} as it is: what it names may be there \
+                 for more than archwarden"
+            );
+        }
+    }
+
+    Ok(hooks == Outcome::Installed || mcp == Outcome::Installed)
 }
 
 /// Says where the installed command has to be runnable from, and when that is

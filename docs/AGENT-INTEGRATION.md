@@ -123,8 +123,9 @@ rejects the write on failure.
 
 - `archwarden install-hooks --claude-code` writes a `PreToolUse` hook in
   `.claude/settings.json` that intercepts `Write` and `Edit` calls.
-- `archwarden install-hooks --cursor`, `--zed`, etc. as those harnesses
-  gain equivalent hook APIs.
+- `archwarden install-hooks --gemini-cli` writes a `BeforeTool` hook in
+  `.gemini/settings.json` that intercepts `write_file` and `replace`.
+- Other harnesses as they gain equivalent hook APIs.
 - LSP diagnostics (v1) cover the editor-side case: agents that respect the
   LSP see the diagnostic in real time.
 
@@ -310,7 +311,25 @@ One-shot installer that writes the appropriate harness hook file.
 - `--claude-code` — writes three entries in `.claude/settings.json`, all
   running `archwarden hook claude-code`, plus an `.mcp.json` at the repository
   root naming `archwarden mcp`.
-- Future flags for other harnesses as their hook APIs stabilise.
+- `--gemini-cli` — writes the same three entries in Gemini CLI's names into
+  `.gemini/settings.json` (`BeforeTool` matched to `write_file|replace`,
+  `AfterAgent`, `SessionStart`), all running `archwarden hook gemini-cli`; the
+  `archwarden` MCP server under `mcpServers` in the same file; and `AGENTS.md`
+  in `context.fileName`, which Gemini CLI otherwise does not read. A list that
+  is not there gets `GEMINI.md` too, since naming one replaces the default.
+  `--remove` takes out the hooks and the server and leaves `context.fileName`
+  alone: a name in that list may be there for the project's own reasons.
+- Both flags at once install both. Other harnesses as their hook APIs
+  stabilise.
+
+**One judgement, a dialect per harness.** Both harnesses ask the same three
+questions in payloads that share their field names (`hook_event_name`,
+`tool_name`, `tool_input.file_path`, `cwd`) and differ in the words around them:
+the events, the tools that write, and how a refusal is spelled — Claude Code's
+`hookSpecificOutput.permissionDecision: "deny"` against Gemini CLI's
+`decision: "deny"` with a `reason` it hands the agent as the tool's error. That
+vocabulary is one table per harness (`Protocol` in `hook.rs`), and judging the
+write is the same code for both, so one file cannot get two answers. Decision 43.
 
 **The harness has to be able to run it, and that is not something this can
 check.** The command written is the one that works *where the installer ran*,

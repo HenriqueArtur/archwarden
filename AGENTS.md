@@ -794,9 +794,9 @@ still means the project would rather you did it the other way.
 ## The pre-write hook
 
 A repository may wire archwarden into a harness so invalid writes are rejected
-before they land. `npx archwarden install-hooks --claude-code` writes it and
-prints the command it installed. For Claude Code that is
-`.claude/settings.json`:
+before they land. `npx archwarden install-hooks --claude-code` (or
+`--gemini-cli`, or both) writes it and prints the command it installed. For
+Claude Code that is `.claude/settings.json`:
 
 ```json
 {
@@ -812,6 +812,12 @@ prints the command it installed. For Claude Code that is
   }
 }
 ```
+
+For Gemini CLI it is `.gemini/settings.json`: the same command, `archwarden
+hook gemini-cli`, under `BeforeTool` (matching `write_file|replace`),
+`AfterAgent` and `SessionStart`, beside the `archwarden` MCP server and with
+`AGENTS.md` added to `context.fileName` — which is how this file reaches you
+there. A refused write comes back as the tool's error, with the same message.
 
 If a write is denied, the message names the rules and points at
 `scaffold <path>`. Ask for the shape rather than trying variations.

@@ -1,8 +1,19 @@
-//! `archwarden hook claude-code` — answering a harness's pre-write question.
+//! `archwarden hook <harness>` — answering a harness's pre-write question.
 //!
 //! The command `install-hooks` puts in the harness's path. It reads the
-//! `PreToolUse` event from stdin, finds what the tool is about to write, and
-//! answers in the protocol Claude Code understands.
+//! harness's before-a-tool event from stdin, finds what the tool is about to
+//! write, and answers in the protocol that harness understands.
+//!
+//! # One question, a dialect per harness
+//!
+//! Claude Code and Gemini CLI ask the same three questions — a write is about to
+//! happen, the turn is over, a session is starting — in payloads that share their
+//! field names and differ in the words around them: the events are called
+//! something else, the tools that write are called something else, and a refusal
+//! is spelled differently. [`Protocol`] is that vocabulary, one table per
+//! harness, and it is the only place a harness's name for anything is written.
+//! Judging the write is the same code for every harness, which is the point: two
+//! harnesses must not get two answers about one file.
 //!
 //! # Two rules this obeys
 //!
@@ -18,8 +29,57 @@
 
 use serde_json::{Value, json};
 
-/// The event this command answers.
-const EVENT: &str = "PreToolUse";
+use crate::command::Harness;
+
+/// What one harness calls the things every harness has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Protocol {
+    /// The harness's name on the command line: `archwarden hook <name>`.
+    pub name: &'static str,
+    /// The project file its hooks are declared in.
+    pub settings: &'static str,
+    /// The event sent before a tool runs, which can refuse it.
+    pub before_write: &'static str,
+    /// The event sent once the agent has finished its turn.
+    pub turn_over: &'static str,
+    /// The event sent when a session starts or resumes.
+    pub session: &'static str,
+    /// The tools that write files, as the harness's matcher spells them.
+    pub writers: &'static str,
+}
+
+impl Harness {
+    /// This harness's vocabulary.
+    ///
+    /// Read from each harness's own documentation, not assumed from the other's:
+    /// a matcher naming an event or a tool that does not exist installs cleanly
+    /// and fires never, which is a gate that looks installed and is not.
+    #[must_use]
+    pub fn protocol(self) -> Protocol {
+        match self {
+            Self::ClaudeCode => Protocol {
+                name: "claude-code",
+                settings: ".claude/settings.json",
+                before_write: "PreToolUse",
+                turn_over: "Stop",
+                session: "SessionStart",
+                writers: "Write|Edit|MultiEdit",
+            },
+            // `write_file` sends the document and `replace` a replacement; the
+            // tools reference lists no other tool that writes. `AfterAgent` is
+            // the end of a turn, and only retries it on `decision: "deny"`,
+            // which this never sends.
+            Self::GeminiCli => Protocol {
+                name: "gemini-cli",
+                settings: ".gemini/settings.json",
+                before_write: "BeforeTool",
+                turn_over: "AfterAgent",
+                session: "SessionStart",
+                writers: "write_file|replace",
+            },
+        }
+    }
+}
 
 /// What the hook decided.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,33 +120,28 @@ pub enum Event {
     Other,
 }
 
-/// Which event the payload announces.
+/// Which event the payload announces, in `harness`'s names for them.
 ///
 /// Absent means [`PreToolUse`](Event::PreToolUse): that is what every hook
 /// installed before this sent, and a harness that stops sending the field must
-/// not silently change what the hook does.
+/// not silently change what the hook does. The variants keep Claude Code's
+/// names because they were first; each harness's own spelling is in its
+/// [`Protocol`].
 #[must_use]
-pub fn event(payload: &str) -> Event {
+pub fn event(harness: Harness, payload: &str) -> Event {
     let Ok(parsed) = serde_json::from_str::<Value>(payload) else {
         return Event::PreToolUse;
     };
+    let protocol = harness.protocol();
 
     match parsed.get("hook_event_name").and_then(Value::as_str) {
-        None | Some(EVENT) => Event::PreToolUse,
-        Some("Stop") => Event::Stop,
-        Some(SESSION_EVENT) => Event::SessionStart,
+        None => Event::PreToolUse,
+        Some(name) if name == protocol.before_write => Event::PreToolUse,
+        Some(name) if name == protocol.turn_over => Event::Stop,
+        Some(name) if name == protocol.session => Event::SessionStart,
         Some(_) => Event::Other,
     }
 }
-
-/// The event a session announces itself with.
-///
-/// Read from the Claude Code build this was written against rather than
-/// assumed, along with the five values its `source` field takes —
-/// `startup`, `resume`, `clear`, `compact` and `fork`. Issue #66 asked for
-/// exactly that, because a matcher naming an event that does not exist
-/// installs cleanly and fires never.
-pub const SESSION_EVENT: &str = "SessionStart";
 
 /// Where the harness thinks the repository is.
 ///
@@ -158,14 +213,15 @@ pub fn target(payload: &str) -> Target {
 /// a rule the pending write already satisfied. That last one has no way out
 /// from inside an agent loop. Issue #55.
 ///
-/// `on_disk` is what is there now, which `Edit` and `MultiEdit` need because
-/// they send a replacement rather than a document.
+/// `on_disk` is what is there now, which an edit needs because it sends a
+/// replacement rather than a document: Claude Code's `Edit` and `MultiEdit`,
+/// Gemini CLI's `replace`.
 ///
 /// `None` when the event is a tool this cannot replay, or an edit that does not
 /// apply. Both mean *"judge the file as it is"*, and the caller says so rather
 /// than pretending it read the write.
 #[must_use]
-pub fn pending(payload: &str, on_disk: &str) -> Option<String> {
+pub fn pending(harness: Harness, payload: &str, on_disk: &str) -> Option<String> {
     let event: Value = serde_json::from_str(payload).ok()?;
     let input = event.get("tool_input")?;
 
@@ -174,8 +230,8 @@ pub fn pending(payload: &str, on_disk: &str) -> Option<String> {
         return Some(content.to_owned());
     }
 
-    match event.get("tool_name").and_then(Value::as_str) {
-        Some("Edit") => apply(
+    match (harness, event.get("tool_name").and_then(Value::as_str)) {
+        (Harness::ClaudeCode, Some("Edit")) => apply(
             on_disk,
             input.get("old_string")?.as_str()?,
             input.get("new_string")?.as_str()?,
@@ -184,7 +240,7 @@ pub fn pending(payload: &str, on_disk: &str) -> Option<String> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         ),
-        Some("MultiEdit") => {
+        (Harness::ClaudeCode, Some("MultiEdit")) => {
             let edits = input.get("edits")?.as_array()?;
             edits.iter().try_fold(on_disk.to_owned(), |text, edit| {
                 apply(
@@ -197,6 +253,17 @@ pub fn pending(payload: &str, on_disk: &str) -> Option<String> {
                 )
             })
         }
+        // One replacement, unique unless `allow_multiple` says otherwise: the
+        // same contract as Claude Code's `Edit`, under other names.
+        (Harness::GeminiCli, Some("replace")) => apply(
+            on_disk,
+            input.get("old_string")?.as_str()?,
+            input.get("new_string")?.as_str()?,
+            input
+                .get("allow_multiple")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        ),
         // A tool whose replacement this does not know how to replay. Guessing
         // would answer about a file the write never produces.
         _ => None,
@@ -224,22 +291,28 @@ fn apply(text: &str, old: &str, new: &str, all: bool) -> Option<String> {
     })
 }
 
-/// Renders a decision in Claude Code's hook protocol.
+/// Renders a decision in `harness`'s hook protocol.
 ///
-/// The deny shape is the one the official plugins emit:
+/// Claude Code's deny shape is the one its official plugins emit:
 /// `hookSpecificOutput.permissionDecision`, with the explanation in
-/// `systemMessage`.
+/// `systemMessage`. Gemini CLI's is `decision: "deny"` with a `reason`, which it
+/// hands to the agent as the tool's error — the reader the explanation is for,
+/// since it names the fix. A note is `systemMessage` in both.
 #[must_use]
-pub fn respond(decision: &Decision) -> String {
-    let response = match decision {
-        Decision::Allow => json!({}),
-        Decision::Note(message) => json!({ "systemMessage": message }),
-        Decision::Deny(reason) => json!({
+pub fn respond(harness: Harness, decision: &Decision) -> String {
+    let response = match (harness, decision) {
+        (_, Decision::Allow) => json!({}),
+        (_, Decision::Note(message)) => json!({ "systemMessage": message }),
+        (Harness::ClaudeCode, Decision::Deny(reason)) => json!({
             "hookSpecificOutput": {
-                "hookEventName": EVENT,
+                "hookEventName": harness.protocol().before_write,
                 "permissionDecision": "deny",
             },
             "systemMessage": reason,
+        }),
+        (Harness::GeminiCli, Decision::Deny(reason)) => json!({
+            "decision": "deny",
+            "reason": reason,
         }),
     };
 
@@ -250,7 +323,7 @@ pub fn respond(decision: &Decision) -> String {
     format!("{response}\n")
 }
 
-/// Renders what a session is told, in Claude Code's hook protocol.
+/// Renders what a session is told, in `harness`'s hook protocol.
 ///
 /// `additionalContext` is the field that reaches the model. Measured rather
 /// than assumed: a hook returning it was given a marker no other channel could
@@ -260,18 +333,22 @@ pub fn respond(decision: &Decision) -> String {
 /// which the documentation describes as *shown to the user*. That is the right
 /// reader for it — the user is who can fix a broken config, and the model would
 /// carry the sentence in every session until they did, unable to act on it.
+///
+/// Gemini CLI reads the same `additionalContext` and injects it as the first
+/// turn, and documents no `hookEventName` beside it, so none is sent.
 #[must_use]
-pub fn session(context: Option<&str>, problem: Option<&str>) -> String {
+pub fn session(harness: Harness, context: Option<&str>, problem: Option<&str>) -> String {
     let mut response = json!({});
 
     if let (Some(context), Some(object)) = (context, response.as_object_mut()) {
-        object.insert(
-            "hookSpecificOutput".to_owned(),
-            json!({
-                "hookEventName": SESSION_EVENT,
+        let output = match harness {
+            Harness::ClaudeCode => json!({
+                "hookEventName": harness.protocol().session,
                 "additionalContext": context,
             }),
-        );
+            Harness::GeminiCli => json!({ "additionalContext": context }),
+        };
+        object.insert("hookSpecificOutput".to_owned(), output);
     }
 
     if let (Some(problem), Some(object)) = (problem, response.as_object_mut()) {
@@ -878,13 +955,13 @@ mod tests {
     /// fills someone's debug log is a hook they uninstall.
     #[test]
     fn allowing_emits_an_empty_object() {
-        assert_eq!(respond(&Decision::Allow), "{}\n");
+        assert_eq!(respond(Harness::ClaudeCode, &Decision::Allow), "{}\n");
     }
 
     /// The deny shape the official plugins emit.
     #[test]
     fn denying_uses_the_documented_protocol() {
-        let response = respond(&Decision::Deny("nope".to_owned()));
+        let response = respond(Harness::ClaudeCode, &Decision::Deny("nope".to_owned()));
         let parsed: Value = serde_json::from_str(&response).expect("valid JSON");
 
         assert_eq!(parsed["hookSpecificOutput"]["hookEventName"], "PreToolUse");
@@ -896,7 +973,7 @@ mod tests {
     /// deserves: decision 1 says warnings are visible and do not gate.
     #[test]
     fn a_note_is_shown_without_denying() {
-        let response = respond(&Decision::Note("careful".to_owned()));
+        let response = respond(Harness::ClaudeCode, &Decision::Note("careful".to_owned()));
         let parsed: Value = serde_json::from_str(&response).expect("valid JSON");
 
         assert_eq!(parsed["systemMessage"], "careful");
@@ -1007,7 +1084,7 @@ mod tests {
             "file_path":"/repo/a.ts","content":"export const A = 1;"}}"#;
 
         assert_eq!(
-            pending(event, "on disk, and irrelevant"),
+            pending(Harness::ClaudeCode, event, "on disk, and irrelevant"),
             Some("export const A = 1;".to_owned())
         );
     }
@@ -1021,7 +1098,7 @@ mod tests {
             "file_path":"/repo/a.ts","old_string":"Wrong","new_string":"Right"}}"#;
 
         assert_eq!(
-            pending(event, "export function Wrong() {}"),
+            pending(Harness::ClaudeCode, event, "export function Wrong() {}"),
             Some("export function Right() {}".to_owned())
         );
     }
@@ -1034,7 +1111,10 @@ mod tests {
             "file_path":"/repo/a.ts","old_string":"a","new_string":"b",
             "replace_all":true}}"#;
 
-        assert_eq!(pending(event, "a-a-a"), Some("b-b-b".to_owned()));
+        assert_eq!(
+            pending(Harness::ClaudeCode, event, "a-a-a"),
+            Some("b-b-b".to_owned())
+        );
     }
 
     /// `MultiEdit` applies its edits in order, each to the result of the last.
@@ -1045,7 +1125,10 @@ mod tests {
                 {"old_string":"one","new_string":"two"},
                 {"old_string":"two","new_string":"three"}]}}"#;
 
-        assert_eq!(pending(event, "one"), Some("three".to_owned()));
+        assert_eq!(
+            pending(Harness::ClaudeCode, event, "one"),
+            Some("three".to_owned())
+        );
     }
 
     /// An edit whose `old_string` is not there produces no text at all.
@@ -1059,7 +1142,10 @@ mod tests {
         let event = r#"{"tool_name":"Edit","tool_input":{
             "file_path":"/repo/a.ts","old_string":"absent","new_string":"x"}}"#;
 
-        assert_eq!(pending(event, "export function Wrong() {}"), None);
+        assert_eq!(
+            pending(Harness::ClaudeCode, event, "export function Wrong() {}"),
+            None
+        );
     }
 
     /// A tool this hook does not know how to replay yields nothing, and the
@@ -1069,15 +1155,18 @@ mod tests {
         let event = r#"{"tool_name":"NotebookEdit","tool_input":{
             "file_path":"/repo/a.ipynb","cell":"3"}}"#;
 
-        assert_eq!(pending(event, "whatever"), None);
+        assert_eq!(pending(Harness::ClaudeCode, event, "whatever"), None);
     }
     /// The harness says which event it is sending, and one command answers
     /// both. Issue #61.
     #[test]
     fn the_event_is_read_from_the_payload() {
-        assert_eq!(event(WRITE), Event::PreToolUse);
+        assert_eq!(event(Harness::ClaudeCode, WRITE), Event::PreToolUse);
         assert_eq!(
-            event(r#"{"hook_event_name":"Stop","session_id":"abc"}"#),
+            event(
+                Harness::ClaudeCode,
+                r#"{"hook_event_name":"Stop","session_id":"abc"}"#
+            ),
             Event::Stop
         );
     }
@@ -1088,7 +1177,10 @@ mod tests {
     #[test]
     fn a_payload_with_no_event_name_is_the_pre_write_one() {
         assert_eq!(
-            event(r#"{"tool_input":{"file_path":"/repo/a.ts"}}"#),
+            event(
+                Harness::ClaudeCode,
+                r#"{"tool_input":{"file_path":"/repo/a.ts"}}"#
+            ),
             Event::PreToolUse
         );
     }
@@ -1102,14 +1194,20 @@ mod tests {
     /// the rest has to keep being exercised by one that genuinely is unknown.
     #[test]
     fn an_event_this_build_does_not_know_is_named_as_such() {
-        assert_eq!(event(r#"{"hook_event_name":"PostCompact"}"#), Event::Other);
+        assert_eq!(
+            event(Harness::ClaudeCode, r#"{"hook_event_name":"PostCompact"}"#),
+            Event::Other
+        );
     }
 
     /// And `SessionStart` is now one it does know. Issue #66.
     #[test]
     fn a_session_starting_is_its_own_event() {
         assert_eq!(
-            event(r#"{"hook_event_name":"SessionStart","source":"compact"}"#),
+            event(
+                Harness::ClaudeCode,
+                r#"{"hook_event_name":"SessionStart","source":"compact"}"#
+            ),
             Event::SessionStart
         );
     }
@@ -1196,5 +1294,164 @@ mod tests {
         assert_eq!(seen_as(r#"{"cwd":""}"#), None, "empty is not a root");
         assert_eq!(seen_as("not json"), None);
         assert_eq!(seen_as(r#"{"cwd":42}"#), None, "and neither is a number");
+    }
+}
+
+#[cfg(test)]
+mod gemini_tests {
+    use super::{Decision, Event, Target, event, pending, respond, session, target};
+    use crate::command::Harness;
+    use serde_json::Value;
+
+    const GEMINI: Harness = Harness::GeminiCli;
+
+    /// A `BeforeTool` payload as Gemini CLI documents it: the same base fields as
+    /// Claude Code's, under another event name.
+    const WRITE: &str = r#"{"session_id":"s","cwd":"/repo","hook_event_name":"BeforeTool",
+        "timestamp":"2026-12-21T12:00:00Z","tool_name":"write_file",
+        "tool_input":{"file_path":"/repo/src/a.ts","content":"export const A = 1;"}}"#;
+
+    /// Each harness's name is the one its `hook <name>` subcommand parses, so the
+    /// command `install-hooks` writes is the command that answers.
+    #[test]
+    fn a_protocols_name_is_the_name_the_command_line_takes() {
+        use clap::ValueEnum as _;
+        for harness in Harness::value_variants() {
+            assert_eq!(
+                Harness::from_str(harness.protocol().name, false),
+                Ok(*harness)
+            );
+        }
+    }
+
+    /// Gemini CLI's three events, by its own names.
+    #[test]
+    fn gemini_events_are_read_by_their_own_names() {
+        assert_eq!(event(GEMINI, WRITE), Event::PreToolUse);
+        assert_eq!(
+            event(GEMINI, r#"{"hook_event_name":"AfterAgent"}"#),
+            Event::Stop
+        );
+        assert_eq!(
+            event(
+                GEMINI,
+                r#"{"hook_event_name":"SessionStart","source":"startup"}"#
+            ),
+            Event::SessionStart
+        );
+    }
+
+    /// And not by the other harness's. A `PreToolUse` sent to the Gemini dialect is
+    /// an event it does not know, not a write: the dialects are separate, or a
+    /// hook installed for one harness answers the other's questions.
+    #[test]
+    fn an_event_named_by_another_harness_is_not_this_ones() {
+        assert_eq!(
+            event(GEMINI, r#"{"hook_event_name":"PreToolUse"}"#),
+            Event::Other
+        );
+        assert_eq!(event(GEMINI, r#"{"hook_event_name":"Stop"}"#), Event::Other);
+        assert_eq!(
+            event(Harness::ClaudeCode, r#"{"hook_event_name":"BeforeTool"}"#),
+            Event::Other
+        );
+    }
+
+    /// The path is where Claude Code keeps it too.
+    #[test]
+    fn the_target_is_read_from_a_gemini_payload() {
+        assert_eq!(target(WRITE), Target::Path("/repo/src/a.ts".to_owned()));
+    }
+
+    /// `write_file` carries the whole document.
+    #[test]
+    fn a_gemini_write_carries_its_own_content() {
+        assert_eq!(
+            pending(GEMINI, WRITE, "on disk, and irrelevant"),
+            Some("export const A = 1;".to_owned())
+        );
+    }
+
+    /// `replace` carries one replacement, applied once unless `allow_multiple`.
+    #[test]
+    fn a_gemini_replace_is_applied_to_what_is_there() {
+        let once = r#"{"tool_name":"replace","tool_input":{"file_path":"/repo/a.ts",
+            "instruction":"rename","old_string":"a","new_string":"b"}}"#;
+        let every = r#"{"tool_name":"replace","tool_input":{"file_path":"/repo/a.ts",
+            "instruction":"rename","old_string":"a","new_string":"b","allow_multiple":true}}"#;
+
+        assert_eq!(pending(GEMINI, once, "a-a-a"), Some("b-a-a".to_owned()));
+        assert_eq!(pending(GEMINI, every, "a-a-a"), Some("b-b-b".to_owned()));
+    }
+
+    /// A `replace` whose `old_string` is not there writes nothing, and the file is
+    /// judged as it is -- the same answer Claude Code's `Edit` gets.
+    #[test]
+    fn a_gemini_replace_that_does_not_apply_yields_nothing() {
+        let absent = r#"{"tool_name":"replace","tool_input":{"file_path":"/repo/a.ts",
+            "old_string":"absent","new_string":"x"}}"#;
+
+        assert_eq!(pending(GEMINI, absent, "export const A = 1;"), None);
+    }
+
+    /// Another harness's tool name is not replayed: Gemini CLI has no `Edit`, and a
+    /// payload naming one is not a write this knows how to reconstruct.
+    #[test]
+    fn a_tool_named_by_another_harness_is_not_replayed() {
+        let edit = r#"{"tool_name":"Edit","tool_input":{"file_path":"/repo/a.ts",
+            "old_string":"a","new_string":"b"}}"#;
+
+        assert_eq!(pending(GEMINI, edit, "a"), None);
+        let replace = r#"{"tool_name":"replace","tool_input":{"file_path":"/repo/a.ts",
+            "old_string":"a","new_string":"b"}}"#;
+        assert_eq!(pending(Harness::ClaudeCode, replace, "a"), None);
+    }
+
+    /// Gemini CLI refuses a tool on `decision: "deny"` and hands `reason` to the
+    /// agent as the tool's error. Claude Code's `hookSpecificOutput` shape means
+    /// nothing to it, and a refusal it cannot read is a write that goes through.
+    #[test]
+    fn a_gemini_denial_is_a_decision_with_a_reason() {
+        let response = respond(GEMINI, &Decision::Deny("nope".to_owned()));
+        let parsed: Value = serde_json::from_str(&response).expect("valid JSON");
+
+        assert_eq!(parsed["decision"], "deny");
+        assert_eq!(parsed["reason"], "nope");
+        assert!(parsed.get("hookSpecificOutput").is_none(), "{response}");
+    }
+
+    /// A note and an allowance are the same in both dialects.
+    #[test]
+    fn a_gemini_note_is_a_system_message_and_allowing_is_an_empty_object() {
+        let note: Value =
+            serde_json::from_str(&respond(GEMINI, &Decision::Note("careful".to_owned())))
+                .expect("valid JSON");
+
+        assert_eq!(note["systemMessage"], "careful");
+        assert!(note.get("decision").is_none(), "a note refuses nothing");
+        assert_eq!(respond(GEMINI, &Decision::Allow), "{}\n");
+    }
+
+    /// A session is given its rules in `additionalContext`, which Gemini CLI injects
+    /// as the first turn; a broken config is told to the user.
+    #[test]
+    fn a_gemini_session_gets_the_context_and_the_user_gets_the_problem() {
+        let told: Value =
+            serde_json::from_str(&session(GEMINI, Some("the rules"), None)).expect("valid JSON");
+        assert_eq!(told["hookSpecificOutput"]["additionalContext"], "the rules");
+        assert!(
+            told["hookSpecificOutput"].get("hookEventName").is_none(),
+            "a field Gemini CLI does not document is not sent"
+        );
+
+        let broken: Value =
+            serde_json::from_str(&session(GEMINI, None, Some("no config"))).expect("valid JSON");
+        assert!(broken.get("hookSpecificOutput").is_none());
+        assert!(
+            broken["systemMessage"]
+                .as_str()
+                .is_some_and(|message| message.contains("no config")),
+            "{broken}"
+        );
     }
 }
