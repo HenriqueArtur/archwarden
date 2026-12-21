@@ -17,6 +17,29 @@ saying so.
 
 ## [Unreleased]
 
+### Added
+
+- **Gemini CLI.** `install-hooks --gemini-cli` wires archwarden into
+  `.gemini/settings.json`: the pre-write hook under `BeforeTool` for
+  `write_file` and `replace`, the end-of-turn report under `AfterAgent`, the
+  module map under `SessionStart`, the MCP server under `mcpServers`, and
+  `AGENTS.md` in `context.fileName`, which Gemini CLI does not read unless told.
+  `archwarden hook gemini-cli` answers in Gemini CLI's dialect: a refusal is
+  `decision: "deny"` with the explanation in `reason`, which reaches the agent as
+  the tool's error. Checked against Gemini CLI 0.74.1 on Vertex AI: a write
+  breaking a `naming` rule was refused, and the agent asked `describe`,
+  `scaffold` and `check_write` over MCP and wrote the file the rule wanted.
+  `--claude-code` and `--gemini-cli` together install both. Decision 43.
+
+### Fixed
+
+- **`install-hooks --remove` no longer breaks a settings file written on one
+  line.** Taking archwarden's key out cut from the start of the line, which in a
+  compact file is the opening brace and every property before it, leaving text
+  that is not JSON. It now cuts from the start of the line only when the
+  property has the line to itself. This applied to Claude Code's
+  `.claude/settings.json` and `.mcp.json` as well; found wiring Gemini CLI.
+
 ## [0.38.0] — 2026-12-17
 
 **This changes what an existing, unchanged config reports**, on any repository

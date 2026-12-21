@@ -62,16 +62,19 @@
 
 use serde_json::{Map, Value, json};
 
-/// Where Claude Code keeps its project settings.
-pub const CLAUDE_SETTINGS: &str = ".claude/settings.json";
+use crate::hook::Protocol;
 
-/// The command, and the key archwarden recognises its own entry by.
+/// The command, and the key archwarden recognises its own entry by, in one
+/// harness's settings.
 ///
 /// Every form it installs ends in this, so matching on it as a substring
 /// recognises the `npx` one, a path someone wrote by hand, and the bare
 /// command alike. An entry it failed to recognise would be duplicated on the
 /// next run, and every write checked twice.
-pub const HOOK_COMMAND: &str = "archwarden hook claude-code";
+#[must_use]
+pub fn ours(protocol: Protocol) -> String {
+    format!("archwarden hook {}", protocol.name)
+}
 
 /// How to invoke archwarden from a process the harness starts, rather than
 /// from an npm script.
@@ -111,39 +114,11 @@ pub fn invocation(root: &camino::Utf8Path) -> String {
 /// finds it.
 const LOCAL_BINARY: &str = "node_modules/.bin/archwarden";
 
-/// The command to install in `root`.
+/// The command to install in `root` for one harness.
 #[must_use]
-pub fn hook_command(root: &camino::Utf8Path) -> String {
-    format!("{} hook claude-code", invocation(root))
+pub fn hook_command(root: &camino::Utf8Path, protocol: Protocol) -> String {
+    format!("{} hook {}", invocation(root), protocol.name)
 }
-
-/// The tools whose writes are worth intercepting.
-const MATCHER: &str = "Write|Edit|MultiEdit";
-
-/// The event archwarden hooks into before a write.
-const EVENT: &str = "PreToolUse";
-
-/// The event archwarden hooks into once the turn is over.
-///
-/// The pre-write hook sees one write at a time, and a rule about a *group* of
-/// files cannot be judged from one of them — a `presence` rule requiring three
-/// files makes all three illegal until all three exist, so no order passes.
-/// This is where that class is caught. Issue #61.
-const STOP_EVENT: &str = "Stop";
-
-/// The event archwarden hooks into when a session begins.
-///
-/// Installed **with no matcher**, and that is the decision rather than an
-/// omission. `SessionStart` fires with a `source` and a matcher is compared
-/// against it — this build's Claude Code takes `startup`, `resume`, `clear`,
-/// `compact` and `fork`. An entry naming three of them installs cleanly and
-/// covers half the sessions in silence, which is issue #66's stated fear and
-/// this project's recurring shape of failure.
-///
-/// A matcher that is not there cannot miss a source, including one added after
-/// this was written. The cost is firing on `clear` too, which is a session that
-/// has just had its context wiped and wants the map more than any other.
-const SESSION_EVENT: &str = "SessionStart";
 
 /// What an install or removal did, for a message the user can trust.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,8 +133,25 @@ pub enum Outcome {
     NotInstalled,
 }
 
-/// Adds archwarden's pre-write hook to `settings`, or reports it was already
-/// there.
+/// Adds archwarden's hooks to one harness's `settings`, or reports they were
+/// already there.
+///
+/// Three events, each the harness's own name for it (see [`Protocol`]):
+///
+/// - **Before a write**, matched to the tools that write.
+/// - **The turn is over.** The pre-write hook sees one write at a time, and a
+///   rule about a *group* of files cannot be judged from one of them — a
+///   `presence` rule requiring three files makes all three illegal until all
+///   three exist, so no order passes. This is where that class is caught.
+///   Issue #61.
+/// - **A session begins**, installed **with no matcher**, and that is the
+///   decision rather than an omission. The event fires with a `source` and a
+///   matcher is compared against it — Claude Code takes `startup`, `resume`,
+///   `clear`, `compact` and `fork`. An entry naming three of them installs
+///   cleanly and covers half the sessions in silence, which is issue #66's
+///   stated fear and this project's recurring shape of failure. A matcher that
+///   is not there cannot miss a source, including one added after this was
+///   written.
 ///
 /// `settings` is the file's current contents, or `None` when there is no file
 /// yet. `command` is what to install, from [`hook_command`]. Returns the
@@ -167,8 +159,12 @@ pub enum Outcome {
 ///
 /// # Errors
 /// A message naming the problem, when the file is not a JSON object.
-pub fn install(settings: Option<&str>, command: &str) -> Result<(String, Outcome), String> {
-    let mut root = parse(settings)?;
+pub fn install(
+    protocol: Protocol,
+    settings: Option<&str>,
+    command: &str,
+) -> Result<(String, Outcome), String> {
+    let mut root = parse_as(settings, protocol.settings)?;
 
     // Each event decided on its own. A shared flag made the pre-write entry get
     // pushed a second time whenever only the stop one was missing -- an entry
@@ -178,9 +174,15 @@ pub fn install(settings: Option<&str>, command: &str) -> Result<(String, Outcome
     // Both run the same command, which dispatches on the event it is sent. Two
     // commands would let a hook be wired to the wrong event and answer the
     // wrong question in silence.
-    let added_write = add_entry(&mut root, EVENT, Some(MATCHER), command)?;
-    let added_stop = add_entry(&mut root, STOP_EVENT, None, command)?;
-    let added_session = add_entry(&mut root, SESSION_EVENT, None, command)?;
+    let added_write = add_entry(
+        protocol,
+        &mut root,
+        protocol.before_write,
+        Some(protocol.writers),
+        command,
+    )?;
+    let added_stop = add_entry(protocol, &mut root, protocol.turn_over, None, command)?;
+    let added_session = add_entry(protocol, &mut root, protocol.session, None, command)?;
 
     if !added_write && !added_stop && !added_session {
         // Unchanged means unchanged: hand back the bytes that came in rather
@@ -205,6 +207,10 @@ pub const MCP_SERVER: &str = "archwarden";
 
 /// Adds archwarden's MCP server to `config`, or reports it was already there.
 ///
+/// `file` is the file `config` was read from, for the messages: Claude Code's
+/// servers are in [`MCP_CONFIG`], Gemini CLI's in its settings beside its hooks.
+/// The `mcpServers` entry has the same shape in both.
+///
 /// Same promise as [`install`] one file over: the `mcpServers` key is replaced
 /// inside the user's own bytes and every other byte is left alone. Somebody
 /// else's server declared beside ours survives both installing and removing,
@@ -212,9 +218,13 @@ pub const MCP_SERVER: &str = "archwarden";
 ///
 /// # Errors
 /// A message naming the problem, when the file is not a JSON object.
-pub fn install_mcp(config: Option<&str>, command: &str) -> Result<(String, Outcome), String> {
-    let mut root = parse_as(config, MCP_CONFIG)?;
-    let servers = object_at_in(&mut root, "mcpServers", MCP_CONFIG)?;
+pub fn install_mcp(
+    config: Option<&str>,
+    file: &str,
+    command: &str,
+) -> Result<(String, Outcome), String> {
+    let mut root = parse_as(config, file)?;
+    let servers = object_at_in(&mut root, "mcpServers", file)?;
 
     // Recognised by name rather than by contents, so a user who added an `env`
     // block or changed the command keeps their edit through an upgrade. The
@@ -239,8 +249,8 @@ pub fn install_mcp(config: Option<&str>, command: &str) -> Result<(String, Outco
 ///
 /// # Errors
 /// A message naming the problem, when the file is not a JSON object.
-pub fn remove_mcp(config: Option<&str>) -> Result<(String, Outcome), String> {
-    let mut root = parse_as(config, MCP_CONFIG)?;
+pub fn remove_mcp(config: Option<&str>, file: &str) -> Result<(String, Outcome), String> {
+    let mut root = parse_as(config, file)?;
 
     let Some(servers) = root.get_mut("mcpServers").and_then(Value::as_object_mut) else {
         return Ok((
@@ -264,12 +274,60 @@ pub fn remove_mcp(config: Option<&str>) -> Result<(String, Outcome), String> {
     Ok((written(config, &root, "mcpServers"), Outcome::Removed))
 }
 
-/// Takes archwarden's hook back out, leaving everything else alone.
+/// The file archwarden's agent instructions are in, and that a harness has to
+/// be told to read.
+pub const AGENTS_FILE: &str = "AGENTS.md";
+
+/// The context file Gemini CLI reads when its settings name none.
+const GEMINI_CONTEXT: &str = "GEMINI.md";
+
+/// Adds [`AGENTS_FILE`] to Gemini CLI's `context.fileName`, or reports it was
+/// already there.
+///
+/// Gemini CLI reads `GEMINI.md` and nothing else unless told otherwise, so the
+/// instructions archwarden keeps in `AGENTS.md` -- what to ask before writing,
+/// and why a write was refused -- never reach a Gemini session without this.
+/// Naming a list replaces the default rather than adding to it, so a settings
+/// file with no list gets both names: dropping `GEMINI.md` would be this
+/// installer taking away a file the project may already have.
+///
+/// A string becomes a list with ours after it, and a list gains ours at the end;
+/// the names someone chose stay, in their order.
+///
+/// # Errors
+/// A message naming the problem, when the file is not a JSON object, or
+/// `context` or its `fileName` is a shape that is not one of those.
+pub fn install_context(settings: Option<&str>, file: &str) -> Result<(String, Outcome), String> {
+    let mut root = parse_as(settings, file)?;
+    let context = object_at_in(&mut root, "context", file)?;
+    let mut names = match context.remove("fileName") {
+        None => vec![json!(GEMINI_CONTEXT)],
+        Some(Value::String(name)) => vec![Value::String(name)],
+        Some(Value::Array(names)) => names,
+        Some(_) => {
+            return Err(format!(
+                "`context.fileName` in `{file}` is neither a name nor a list of names"
+            ));
+        }
+    };
+    if names.iter().any(|name| name.as_str() == Some(AGENTS_FILE)) {
+        return Ok((
+            settings.map_or_else(|| render(&root), str::to_owned),
+            Outcome::AlreadyInstalled,
+        ));
+    }
+    names.push(json!(AGENTS_FILE));
+    context.insert("fileName".to_owned(), Value::Array(names));
+    Ok((written(settings, &root, "context"), Outcome::Installed))
+}
+
+/// Takes archwarden's hooks back out of one harness's settings, leaving
+/// everything else alone.
 ///
 /// # Errors
 /// A message naming the problem, when the file is not a JSON object.
-pub fn remove(settings: Option<&str>) -> Result<(String, Outcome), String> {
-    let mut root = parse(settings)?;
+pub fn remove(protocol: Protocol, settings: Option<&str>) -> Result<(String, Outcome), String> {
+    let mut root = parse_as(settings, protocol.settings)?;
 
     let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
         return Ok((
@@ -281,9 +339,9 @@ pub fn remove(settings: Option<&str>) -> Result<(String, Outcome), String> {
     // Both events, because install writes both. Taking one and leaving the
     // other would report "removed" while a hook of ours kept running -- the
     // uninstall equivalent of a gate that says it is on and is not.
-    let removed = [EVENT, STOP_EVENT, SESSION_EVENT]
+    let removed = [protocol.before_write, protocol.turn_over, protocol.session]
         .into_iter()
-        .filter(|event| take_ours_from(hooks, event))
+        .filter(|event| take_ours_from(protocol, hooks, event))
         .count();
 
     if removed == 0 {
@@ -305,13 +363,13 @@ pub fn remove(settings: Option<&str>) -> Result<(String, Outcome), String> {
 ///
 /// Removes the list itself when it empties: leaving `"PreToolUse": []` behind
 /// is litter, and a reader cannot tell it from a list somebody meant to fill.
-fn take_ours_from(hooks: &mut Map<String, Value>, event: &str) -> bool {
+fn take_ours_from(protocol: Protocol, hooks: &mut Map<String, Value>, event: &str) -> bool {
     let Some(entries) = hooks.get_mut(event).and_then(Value::as_array_mut) else {
         return false;
     };
 
     let before = entries.len();
-    entries.retain(|entry| !has_our_command(entry));
+    entries.retain(|entry| !has_our_command(protocol, entry));
     if entries.len() == before {
         return false;
     }
@@ -328,15 +386,16 @@ fn take_ours_from(hooks: &mut Map<String, Value>, event: &str) -> bool {
 /// `matcher` is `None` for `Stop`, which fires once per turn and has nothing to
 /// match on.
 fn add_entry(
+    protocol: Protocol,
     root: &mut Map<String, Value>,
     event: &str,
     matcher: Option<&str>,
     command: &str,
 ) -> Result<bool, String> {
-    let hooks = object_at(root, "hooks")?;
-    let entries = array_at(hooks, event)?;
+    let hooks = object_at_in(root, "hooks", protocol.settings)?;
+    let entries = array_at(hooks, event, protocol.settings)?;
 
-    if entries.iter().any(has_our_command) {
+    if entries.iter().any(|entry| has_our_command(protocol, entry)) {
         return Ok(false);
     }
 
@@ -353,7 +412,8 @@ fn add_entry(
 /// Matched on the command rather than on the whole block, so a user who
 /// changed the matcher or added a timeout keeps their edit through an
 /// upgrade instead of getting a second copy.
-fn has_our_command(entry: &Value) -> bool {
+fn has_our_command(protocol: Protocol, entry: &Value) -> bool {
+    let ours = ours(protocol);
     entry
         .get("hooks")
         .and_then(Value::as_array)
@@ -361,16 +421,12 @@ fn has_our_command(entry: &Value) -> bool {
             hooks.iter().any(|hook| {
                 hook.get("command")
                     .and_then(Value::as_str)
-                    .is_some_and(|command| command.contains(HOOK_COMMAND))
+                    .is_some_and(|command| command.contains(&ours))
             })
         })
 }
 
-fn parse(settings: Option<&str>) -> Result<Map<String, Value>, String> {
-    parse_as(settings, CLAUDE_SETTINGS)
-}
-
-/// The same, for a file that is not `.claude/settings.json`.
+/// Reads a settings file into an object, naming `file` when it is not one.
 ///
 /// The name is in the message because a user told "it is not a JSON object"
 /// about an unnamed file has two candidates to go and look at.
@@ -391,13 +447,6 @@ fn parse_as(settings: Option<&str>, file: &str) -> Result<Map<String, Value>, St
     }
 }
 
-fn object_at<'a>(
-    root: &'a mut Map<String, Value>,
-    key: &str,
-) -> Result<&'a mut Map<String, Value>, String> {
-    object_at_in(root, key, CLAUDE_SETTINGS)
-}
-
 fn object_at_in<'a>(
     root: &'a mut Map<String, Value>,
     key: &str,
@@ -411,10 +460,11 @@ fn object_at_in<'a>(
 fn array_at<'a>(
     parent: &'a mut Map<String, Value>,
     key: &str,
+    file: &str,
 ) -> Result<&'a mut Vec<Value>, String> {
     let slot = parent.entry(key.to_owned()).or_insert_with(|| json!([]));
     slot.as_array_mut()
-        .ok_or_else(|| format!("`hooks.{key}` in `{CLAUDE_SETTINGS}` is not an array"))
+        .ok_or_else(|| format!("`hooks.{key}` in `{file}` is not an array"))
 }
 
 /// The contents to write: the user's file with one key changed, when that is
@@ -579,7 +629,17 @@ fn swallow_comma(source: &str, start: usize, end: usize) -> Option<(usize, usize
         if source.get(cut..)?.starts_with('\n') {
             cut += 1;
         }
-        return Some((line_start_of(source, start), cut));
+        // From the start of the line only when the property has the line to
+        // itself. In a document on one line, the start of the line is the
+        // opening brace and every property before this one -- cutting from
+        // there left `"b":2}` for `{"hooks":…,"b":2}`, which is not JSON.
+        let line = line_start_of(source, start);
+        let from = if source.get(line..start)?.trim().is_empty() {
+            line
+        } else {
+            start
+        };
+        return Some((from, cut));
     }
 
     let before = source.get(..start)?;
@@ -618,8 +678,24 @@ fn render(root: &Map<String, Value>) -> String {
 mod tests {
     use super::*;
 
+    use crate::command::Harness;
+
+    /// Claude Code's vocabulary, as these tests were written against it.
+    fn claude() -> crate::hook::Protocol {
+        Harness::ClaudeCode.protocol()
+    }
+
+    /// What Claude Code's entry is recognised by.
+    const HOOK_COMMAND: &str = "archwarden hook claude-code";
+    /// The tools that write in Claude Code.
+    const MATCHER: &str = "Write|Edit|MultiEdit";
+    /// Claude Code's pre-write event.
+    const EVENT: &str = "PreToolUse";
+
     fn installed(settings: Option<&str>) -> String {
-        install(settings, HOOK_COMMAND).expect("installs").0
+        install(claude(), settings, HOOK_COMMAND)
+            .expect("installs")
+            .0
     }
 
     /// A directory holding whatever entries the case needs.
@@ -645,7 +721,10 @@ mod tests {
     fn a_node_project_gets_a_command_that_resolves() {
         let (_guard, root) = project(&["package.json"]);
 
-        assert_eq!(hook_command(&root), "npx archwarden hook claude-code");
+        assert_eq!(
+            hook_command(&root, claude()),
+            "npx archwarden hook claude-code"
+        );
     }
 
     /// Without a `package.json` there is no `node_modules/.bin` to reach, so
@@ -656,7 +735,7 @@ mod tests {
     fn a_project_with_no_package_json_calls_the_binary_directly() {
         let (_guard, root) = project(&[]);
 
-        assert_eq!(hook_command(&root), HOOK_COMMAND);
+        assert_eq!(hook_command(&root, claude()), HOOK_COMMAND);
     }
 
     /// An installed archwarden is called where it is, not through `npx`.
@@ -676,7 +755,7 @@ mod tests {
         let (_guard, root) = project(&["package.json", "node_modules/.bin/archwarden"]);
 
         assert_eq!(
-            hook_command(&root),
+            hook_command(&root, claude()),
             "./node_modules/.bin/archwarden hook claude-code"
         );
     }
@@ -688,7 +767,10 @@ mod tests {
     fn a_node_project_with_nothing_installed_still_gets_npx() {
         let (_guard, root) = project(&["package.json"]);
 
-        assert_eq!(hook_command(&root), "npx archwarden hook claude-code");
+        assert_eq!(
+            hook_command(&root, claude()),
+            "npx archwarden hook claude-code"
+        );
     }
 
     /// Both forms have to be recognised as ours, or the next `install-hooks`
@@ -711,10 +793,10 @@ mod tests {
                         {{"type":"command","command":"{command}"}}]}}]}}}}"#
             );
 
-            let (_, outcome) = install(Some(&settings), HOOK_COMMAND).expect("installs");
+            let (_, outcome) = install(claude(), Some(&settings), HOOK_COMMAND).expect("installs");
             assert_eq!(outcome, Outcome::AlreadyInstalled, "{command}");
 
-            let (_, outcome) = remove(Some(&settings)).expect("removes");
+            let (_, outcome) = remove(claude(), Some(&settings)).expect("removes");
             assert_eq!(outcome, Outcome::Removed, "{command}");
         }
     }
@@ -723,7 +805,8 @@ mod tests {
     /// form; this module does not second-guess it.
     #[test]
     fn the_command_handed_in_is_the_command_written() {
-        let (written, _) = install(None, "npx archwarden hook claude-code").expect("installs");
+        let (written, _) =
+            install(claude(), None, "npx archwarden hook claude-code").expect("installs");
 
         assert_eq!(
             entries(&written)[0]["hooks"][0]["command"],
@@ -853,7 +936,7 @@ mod tests {
     /// The first install, into a project that has no settings file at all.
     #[test]
     fn installing_into_nothing_creates_the_hook() {
-        let (written, outcome) = install(None, HOOK_COMMAND).expect("installs");
+        let (written, outcome) = install(claude(), None, HOOK_COMMAND).expect("installs");
 
         assert_eq!(outcome, Outcome::Installed);
         let hooks = entries(&written);
@@ -868,7 +951,7 @@ mod tests {
     #[test]
     fn installing_twice_changes_nothing() {
         let once = installed(None);
-        let (twice, outcome) = install(Some(&once), HOOK_COMMAND).expect("installs");
+        let (twice, outcome) = install(claude(), Some(&once), HOOK_COMMAND).expect("installs");
 
         assert_eq!(outcome, Outcome::AlreadyInstalled);
         assert_eq!(twice, once, "byte-identical");
@@ -916,7 +999,7 @@ mod tests {
              \"Bash(cat:*)\"\n    ]\n  },\n  \"model\":\"opus\"\n}";
 
         let installed_text = installed(Some(theirs));
-        let (removed, outcome) = remove(Some(&installed_text)).expect("removes");
+        let (removed, outcome) = remove(claude(), Some(&installed_text)).expect("removes");
 
         assert_eq!(outcome, Outcome::Removed);
         assert!(
@@ -997,7 +1080,7 @@ mod tests {
             "SessionStart":[{"hooks":[
                 {"type":"command","command":"archwarden hook claude-code"}]}]}}"#;
 
-        let (written, outcome) = install(Some(edited), HOOK_COMMAND).expect("installs");
+        let (written, outcome) = install(claude(), Some(edited), HOOK_COMMAND).expect("installs");
 
         assert_eq!(outcome, Outcome::AlreadyInstalled);
         let hooks = entries(&written);
@@ -1016,7 +1099,7 @@ mod tests {
             {"matcher":"Bash","hooks":[{"type":"command","command":"their-guard"}]}]}}"#;
         let both = installed(Some(theirs));
 
-        let (written, outcome) = remove(Some(&both)).expect("removes");
+        let (written, outcome) = remove(claude(), Some(&both)).expect("removes");
 
         assert_eq!(outcome, Outcome::Removed);
         let hooks = entries(&written);
@@ -1029,7 +1112,7 @@ mod tests {
     #[test]
     fn removing_the_last_hook_leaves_no_empty_husk() {
         let only_ours = installed(None);
-        let (written, outcome) = remove(Some(&only_ours)).expect("removes");
+        let (written, outcome) = remove(claude(), Some(&only_ours)).expect("removes");
 
         assert_eq!(outcome, Outcome::Removed);
         assert_eq!(written.trim(), "{}", "{written}");
@@ -1047,7 +1130,7 @@ mod tests {
             Some(r#"{"hooks":{"PreToolUse":[]}}"#),
             Some(r#"{"hooks":{"SessionStart":[{"hooks":[{"command":"x"}]}]}}"#),
         ] {
-            let (_, outcome) = remove(settings).expect("does not fail");
+            let (_, outcome) = remove(claude(), settings).expect("does not fail");
             assert_eq!(outcome, Outcome::NotInstalled, "{settings:?}");
         }
     }
@@ -1057,11 +1140,11 @@ mod tests {
     #[test]
     fn a_settings_file_we_cannot_read_is_refused() {
         assert_eq!(
-            install(Some("[1, 2]"), HOOK_COMMAND).expect_err("not an object"),
+            install(claude(), Some("[1, 2]"), HOOK_COMMAND).expect_err("not an object"),
             "`.claude/settings.json` is not a JSON object"
         );
         assert!(
-            install(Some("{ oops"), HOOK_COMMAND)
+            install(claude(), Some("{ oops"), HOOK_COMMAND)
                 .expect_err("not JSON")
                 .contains("is not valid JSON"),
         );
@@ -1072,12 +1155,17 @@ mod tests {
     #[test]
     fn a_hooks_key_of_the_wrong_shape_is_named() {
         assert_eq!(
-            install(Some(r#"{"hooks":"none"}"#), HOOK_COMMAND).expect_err("not an object"),
+            install(claude(), Some(r#"{"hooks":"none"}"#), HOOK_COMMAND)
+                .expect_err("not an object"),
             "`hooks` in `.claude/settings.json` is not an object"
         );
         assert_eq!(
-            install(Some(r#"{"hooks":{"PreToolUse":{}}}"#), HOOK_COMMAND)
-                .expect_err("not an array"),
+            install(
+                claude(),
+                Some(r#"{"hooks":{"PreToolUse":{}}}"#),
+                HOOK_COMMAND
+            )
+            .expect_err("not an array"),
             "`hooks.PreToolUse` in `.claude/settings.json` is not an array"
         );
     }
@@ -1086,7 +1174,7 @@ mod tests {
     /// because of a stray `touch` would be unkind.
     #[test]
     fn an_empty_file_is_treated_as_empty_settings() {
-        let (written, outcome) = install(Some("   \n"), HOOK_COMMAND).expect("installs");
+        let (written, outcome) = install(claude(), Some("   \n"), HOOK_COMMAND).expect("installs");
 
         assert_eq!(outcome, Outcome::Installed);
         assert_eq!(entries(&written).len(), 1);
@@ -1142,7 +1230,7 @@ mod tests {
         let old = r#"{"hooks":{"PreToolUse":[{"matcher":"Write|Edit|MultiEdit","hooks":[
             {"type":"command","command":"archwarden hook claude-code"}]}]}}"#;
 
-        let (written, outcome) = install(Some(old), HOOK_COMMAND).expect("installs");
+        let (written, outcome) = install(claude(), Some(old), HOOK_COMMAND).expect("installs");
         let root: Value = serde_json::from_str(&written).expect("valid JSON");
 
         assert_eq!(outcome, Outcome::Installed, "something was installed");
@@ -1162,7 +1250,7 @@ mod tests {
     #[test]
     fn removing_takes_both_events() {
         let written = installed(None);
-        let (removed, outcome) = remove(Some(&written)).expect("removes");
+        let (removed, outcome) = remove(claude(), Some(&written)).expect("removes");
 
         assert_eq!(outcome, Outcome::Removed);
         assert!(
@@ -1196,7 +1284,8 @@ mod tests {
             let settings = Value::Object(hooks);
             let settings = format!(r#"{{"hooks":{settings}}}"#);
 
-            let (written, outcome) = install(Some(&settings), HOOK_COMMAND).expect("installs");
+            let (written, outcome) =
+                install(claude(), Some(&settings), HOOK_COMMAND).expect("installs");
 
             assert_eq!(outcome, Outcome::Installed, "{absent} was missing");
             let parsed: Value = serde_json::from_str(&written).expect("valid JSON");
@@ -1220,7 +1309,8 @@ mod tests {
                     {{"type":"command","command":"{HOOK_COMMAND}"}}]}}]}}}}"#
         );
 
-        let (written, outcome) = install(Some(&settings), HOOK_COMMAND).expect("installs");
+        let (written, outcome) =
+            install(claude(), Some(&settings), HOOK_COMMAND).expect("installs");
 
         assert_eq!(outcome, Outcome::AlreadyInstalled);
         assert_eq!(
@@ -1338,5 +1428,216 @@ mod container_tests {
             Path::new("/nowhere"),
             Path::new("/nowhere/either")
         ));
+    }
+}
+
+#[cfg(test)]
+mod gemini_tests {
+    use super::{AGENTS_FILE, Outcome, install, install_context, install_mcp, ours, remove};
+    use crate::command::Harness;
+    use serde_json::{Value, json};
+
+    const FILE: &str = ".gemini/settings.json";
+
+    fn gemini() -> crate::hook::Protocol {
+        Harness::GeminiCli.protocol()
+    }
+
+    fn parsed(text: &str) -> Value {
+        serde_json::from_str(text).expect("valid JSON")
+    }
+
+    /// Gemini CLI's three events, each with our command, the write one matched to
+    /// the two tools that write.
+    #[test]
+    fn gemini_hooks_go_under_gemini_event_names() {
+        let (written, outcome) =
+            install(gemini(), None, "npx archwarden hook gemini-cli").expect("installs");
+        let root = parsed(&written);
+
+        assert_eq!(outcome, Outcome::Installed);
+        assert_eq!(
+            root["hooks"]["BeforeTool"][0]["matcher"],
+            "write_file|replace"
+        );
+        assert!(root["hooks"]["AfterAgent"][0].get("matcher").is_none());
+        assert!(root["hooks"]["SessionStart"][0].get("matcher").is_none());
+        for event in ["BeforeTool", "AfterAgent", "SessionStart"] {
+            assert_eq!(
+                root["hooks"][event][0]["hooks"][0]["command"], "npx archwarden hook gemini-cli",
+                "{event}"
+            );
+        }
+        assert!(
+            root["hooks"].get("PreToolUse").is_none(),
+            "no Claude Code names"
+        );
+    }
+
+    /// Each harness recognises its own entry and only its own: a Claude Code
+    /// command found in a Gemini settings file is somebody else's, and is
+    /// neither counted as installed nor taken out.
+    #[test]
+    fn a_gemini_install_recognises_only_its_own_entries() {
+        let foreign = json!({"hooks":{"BeforeTool":[{"hooks":[
+            {"type":"command","command":"archwarden hook claude-code"}]}]}})
+        .to_string();
+
+        let (written, outcome) =
+            install(gemini(), Some(&foreign), "archwarden hook gemini-cli").expect("installs");
+        assert_eq!(outcome, Outcome::Installed);
+        assert_eq!(
+            parsed(&written)["hooks"]["BeforeTool"]
+                .as_array()
+                .map(Vec::len),
+            Some(2)
+        );
+
+        let (kept, outcome) = remove(gemini(), Some(&foreign)).expect("removes");
+        assert_eq!(outcome, Outcome::NotInstalled);
+        assert_eq!(kept, foreign);
+        assert_eq!(ours(gemini()), "archwarden hook gemini-cli");
+    }
+
+    /// Installing twice changes nothing, and removing takes out all three.
+    #[test]
+    fn a_gemini_install_is_idempotent_and_removable() {
+        let (once, _) = install(gemini(), None, "archwarden hook gemini-cli").expect("installs");
+        let (twice, outcome) =
+            install(gemini(), Some(&once), "archwarden hook gemini-cli").expect("installs");
+        assert_eq!(outcome, Outcome::AlreadyInstalled);
+        assert_eq!(twice, once);
+
+        let (gone, outcome) = remove(gemini(), Some(&once)).expect("removes");
+        assert_eq!(outcome, Outcome::Removed);
+        assert!(parsed(&gone).get("hooks").is_none(), "{gone}");
+    }
+
+    /// The MCP server goes in the same file, under the same `mcpServers` shape,
+    /// and a problem names that file.
+    #[test]
+    fn the_gemini_mcp_server_goes_in_its_settings() {
+        let (written, outcome) =
+            install_mcp(Some(r#"{"theme":"Default"}"#), FILE, "npx archwarden").expect("installs");
+        assert_eq!(outcome, Outcome::Installed);
+        assert_eq!(
+            parsed(&written)["mcpServers"]["archwarden"],
+            json!({"command":"npx archwarden","args":["mcp"]})
+        );
+
+        let refused =
+            install_mcp(Some(r#"{"mcpServers":[]}"#), FILE, "x").expect_err("not an object");
+        assert!(refused.contains(FILE), "{refused}");
+    }
+
+    /// No `context.fileName` means Gemini CLI reads `GEMINI.md`. Naming a list
+    /// replaces that default, so the list keeps it and adds ours.
+    #[test]
+    fn no_context_file_name_keeps_gemini_md_and_adds_agents_md() {
+        let (written, outcome) = install_context(None, FILE).expect("installs");
+
+        assert_eq!(outcome, Outcome::Installed);
+        assert_eq!(
+            parsed(&written)["context"]["fileName"],
+            json!(["GEMINI.md", AGENTS_FILE])
+        );
+    }
+
+    /// A single name becomes a list with ours after it, and the rest of
+    /// `context` is left as it was.
+    #[test]
+    fn a_single_context_file_name_becomes_a_list() {
+        let settings =
+            r#"{"context":{"fileName":"CONTEXT.md","loadMemoryFromIncludeDirectories":true}}"#;
+        let (written, outcome) = install_context(Some(settings), FILE).expect("installs");
+        let context = &parsed(&written)["context"];
+
+        assert_eq!(outcome, Outcome::Installed);
+        assert_eq!(context["fileName"], json!(["CONTEXT.md", AGENTS_FILE]));
+        assert_eq!(context["loadMemoryFromIncludeDirectories"], true);
+    }
+
+    /// A list gains ours at the end, in the order it was written.
+    #[test]
+    fn a_context_file_list_gains_agents_md_at_the_end() {
+        let settings = r#"{"context":{"fileName":["B.md","A.md"]}}"#;
+        let (written, _) = install_context(Some(settings), FILE).expect("installs");
+
+        assert_eq!(
+            parsed(&written)["context"]["fileName"],
+            json!(["B.md", "A.md", AGENTS_FILE])
+        );
+    }
+
+    /// Already named, in either shape: nothing changes, byte for byte.
+    #[test]
+    fn agents_md_already_named_changes_nothing() {
+        for settings in [
+            r#"{"context":{"fileName":["AGENTS.md"]}}"#,
+            r#"{ "context": { "fileName": ["GEMINI.md", "AGENTS.md"] } }"#,
+        ] {
+            let (written, outcome) = install_context(Some(settings), FILE).expect("installs");
+            assert_eq!(outcome, Outcome::AlreadyInstalled, "{settings}");
+            assert_eq!(written, settings);
+        }
+    }
+
+    /// A `fileName` that is neither a name nor a list is refused by name, rather
+    /// than overwritten with a guess.
+    #[test]
+    fn a_context_file_name_of_another_shape_is_refused() {
+        let refused =
+            install_context(Some(r#"{"context":{"fileName":42}}"#), FILE).expect_err("refused");
+        assert!(refused.contains("context.fileName"), "{refused}");
+        assert!(refused.contains(FILE), "{refused}");
+        assert!(install_context(Some(r#"{"context":"x"}"#), FILE).is_err());
+    }
+}
+
+#[cfg(test)]
+mod compact_documents {
+    use super::{Outcome, remove, remove_mcp, weave};
+    use crate::command::Harness;
+
+    /// A settings file on one line keeps its other properties when one is taken
+    /// out, wherever the one taken out sits. Found removing Gemini CLI's hooks
+    /// from a file a tool had written compactly; Claude Code's settings and
+    /// `.mcp.json` go through the same edit.
+    #[test]
+    fn a_key_taken_out_of_a_one_line_document_leaves_the_rest() {
+        for (text, left) in [
+            (r#"{"hooks":{"X":[1]},"b":2}"#, r#"{"b":2}"#),
+            (r#"{"a":1,"hooks":{"X":[1]},"b":2}"#, r#"{"a":1,"b":2}"#),
+            (r#"{"a":1,"hooks":{"X":[1]}}"#, r#"{"a":1}"#),
+        ] {
+            assert_eq!(weave(text, "hooks", None).as_deref(), Some(left), "{text}");
+        }
+    }
+
+    /// And one with a property per line is still cut by whole lines.
+    #[test]
+    fn a_key_with_a_line_to_itself_is_cut_with_its_line() {
+        let text = "{\n  \"hooks\": {\"X\": [1]},\n  \"b\": 2\n}\n";
+
+        assert_eq!(
+            weave(text, "hooks", None).as_deref(),
+            Some("{\n  \"b\": 2\n}\n")
+        );
+    }
+
+    /// End to end through the uninstallers, on the file that exposed it.
+    #[test]
+    fn removing_from_a_one_line_settings_file_leaves_json() {
+        let settings = r#"{"hooks":{"BeforeTool":[{"hooks":[{"type":"command","command":"archwarden hook gemini-cli"}]}]},"mcpServers":{"archwarden":{"command":"x","args":["mcp"]}},"theme":"Default"}"#;
+        let protocol = Harness::GeminiCli.protocol();
+
+        let (text, outcome) = remove(protocol, Some(settings)).expect("removes");
+        assert_eq!(outcome, Outcome::Removed);
+        let (text, outcome) = remove_mcp(Some(&text), protocol.settings).expect("still JSON");
+        assert_eq!(outcome, Outcome::Removed);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).expect("valid JSON"),
+            serde_json::json!({"theme": "Default"})
+        );
     }
 }

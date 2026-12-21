@@ -17,6 +17,44 @@ Consequences: what this locks us into or unlocks.
 
 ---
 
+### 43 — A harness is a dialect of one protocol
+Status: accepted.
+Context: archwarden spoke one harness's hook protocol, Claude Code's, and Gemini
+CLI was asked for. Its hooks ask the same three questions -- a tool is about to
+run, the turn is over, a session is starting -- in a payload with the same field
+names (`hook_event_name`, `tool_name`, `tool_input.file_path`, `cwd`), and differ
+in the words around them: `BeforeTool`/`AfterAgent` for `PreToolUse`/`Stop`,
+`write_file`/`replace` for `Write`/`Edit`/`MultiEdit`, and a refusal spelled
+`{"decision": "deny", "reason": ...}` rather than
+`hookSpecificOutput.permissionDecision`.
+Decision: one hook command, `archwarden hook <harness>`, and one judgement. What
+differs is a table per harness (`Protocol`: settings file, the three event
+names, the matcher for the tools that write) plus the three places a shape
+differs -- replaying an edit, rendering a decision, rendering a session's
+context -- each a `match` on the harness. `install-hooks` takes a flag per
+harness, and installs what that harness needs to receive the rest of the
+integration: Claude Code reads `AGENTS.md`-shaped guidance and `.mcp.json` on its
+own; Gemini CLI reads neither unless its settings name them, so `--gemini-cli`
+writes the MCP server and adds `AGENTS.md` to `context.fileName` in the same file.
+Alternatives:
+- **A generic hook configured by flags** (`--event-name`, `--deny-shape`).
+  Rejected: every user would be writing a protocol table by hand, and a wrong
+  event name installs cleanly and fires never -- the failure this project
+  exists to refuse, moved into the user's settings.
+- **A second command per harness with its own judging path.** Rejected: two
+  harnesses would get two answers about one file the first time the paths
+  drifted, which is the drift `archwarden-api` exists to make impossible.
+- **Leaving MCP and the context file to the user for Gemini CLI.** Rejected: a
+  hook that refuses a write while the agent cannot read why the rule exists,
+  or ask before writing, is the gate without the guide.
+Consequences: a harness is added by writing its row and its three shapes, and a
+test per shape. `context.fileName` is left alone on removal, because a name in
+that list may be there for more than archwarden. Read from each harness's own
+documentation and checked against a real session, since a protocol learned from
+another harness's is a guess.
+
+---
+
 ### 42 — A template gains a transform, not composition
 Status: accepted.
 Context: issue #185. 72 table files named `<kebab>.table.ts` export

@@ -1259,6 +1259,129 @@ fn the_hook_judges_the_write_and_not_the_file_on_disk() {
         .stdout("{}\n");
 }
 
+/// Gemini CLI, through the binary: the same judgement in its dialect. A
+/// `write_file` that breaks the rule is refused with `decision: "deny"` and the
+/// fix in `reason`, which Gemini CLI hands the agent as the tool's error; a
+/// `replace` that fixes the file on disk goes through.
+#[test]
+fn the_gemini_hook_refuses_a_write_and_lets_the_fix_through() {
+    let dir = repo(&[
+        (
+            "arch.config.json",
+            r#"{"version":0,"rules":[
+                {"type":"naming","id":"usecase-name","level":"error",
+                 "roots":["src/*"],
+                 "file_pattern":"^(?<n>[a-z0-9-]+)\\.use-case\\.ts$",
+                 "must_export":{"kind":["function"],"name":"{{pascal(n)}}"}}]}"#,
+        ),
+        ("src/user/other.ts", "export const a = 1;\n"),
+    ]);
+    let target = dir.path().join("src/user/create-client.use-case.ts");
+    let target = target.to_str().expect("utf-8");
+
+    let refused = archwarden()
+        .current_dir(dir.path())
+        .args(["hook", "gemini-cli"])
+        .write_stdin(format!(
+            r#"{{"hook_event_name":"BeforeTool","tool_name":"write_file",
+               "tool_input":{{"file_path":"{target}","content":"export function Wrong() {{}}"}}}}"#
+        ))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let refused: serde_json::Value = serde_json::from_slice(&refused).expect("JSON");
+    assert_eq!(refused["decision"], "deny", "{refused}");
+    assert!(
+        refused["reason"].as_str().is_some_and(
+            |reason| reason.contains("usecase-name") && reason.contains("CreateClient")
+        ),
+        "{refused}"
+    );
+
+    std::fs::write(target, "export function Wrong() {}\n").expect("write");
+    archwarden()
+        .current_dir(dir.path())
+        .args(["hook", "gemini-cli"])
+        .write_stdin(format!(
+            r#"{{"hook_event_name":"BeforeTool","tool_name":"replace",
+               "tool_input":{{"file_path":"{target}","instruction":"rename",
+               "old_string":"Wrong","new_string":"CreateClient"}}}}"#
+        ))
+        .assert()
+        .success()
+        .stdout("{}\n");
+}
+
+/// The end of a Gemini turn is `AfterAgent`, and what landed is reported as a
+/// note -- never `decision: "deny"`, which would make Gemini CLI retry the turn.
+#[test]
+fn the_gemini_turn_reports_what_landed_without_retrying_it() {
+    let dir = repo(&[
+        (
+            "arch.config.json",
+            r#"{"version":0,"rules":[
+                {"type":"presence","id":"tem-os-tres","level":"error",
+                 "roots":["projetos/*"],
+                 "require":["projeto.md","exercicios.md","diagram.json"]}]}"#,
+        ),
+        ("projetos/01-blink/projeto.md", "# blink\n"),
+    ]);
+    git_init(dir.path());
+
+    let said = archwarden()
+        .current_dir(dir.path())
+        .args(["hook", "gemini-cli"])
+        .write_stdin(r#"{"hook_event_name":"AfterAgent","prompt":"p","prompt_response":"r","stop_hook_active":false}"#)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let said: serde_json::Value = serde_json::from_slice(&said).expect("JSON");
+    assert!(
+        said["systemMessage"]
+            .as_str()
+            .is_some_and(|message| message.contains("exercicios.md")),
+        "{said}"
+    );
+    assert!(
+        said.get("decision").is_none(),
+        "a report, not a retry: {said}"
+    );
+}
+
+/// A Gemini session starts with the rules in `additionalContext`.
+#[test]
+fn a_gemini_session_starts_with_the_rules() {
+    let dir = repo(&[(
+        "arch.config.json",
+        r#"{"version":0,"rules":[
+            {"type":"structure","id":"entity-shape","level":"error",
+             "roots":"src/*","allowed_subfolders":["types"]}]}"#,
+    )]);
+
+    let told = archwarden()
+        .current_dir(dir.path())
+        .args(["hook", "gemini-cli"])
+        .write_stdin(r#"{"hook_event_name":"SessionStart","source":"startup"}"#)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let told: serde_json::Value = serde_json::from_slice(&told).expect("JSON");
+    assert!(
+        told["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .is_some_and(
+                |context| context.contains("1 active rule") && context.contains("describe <path>")
+            ),
+        "{told}"
+    );
+}
+
 /// An `Edit` sends a replacement rather than a document, so the result has to
 /// be reconstructed before it can be judged.
 #[test]
@@ -4045,6 +4168,137 @@ fn a_client_that_names_the_repository_differently_is_still_answered() {
 /// Committable, so it travels with the project — and it names the same
 /// `./node_modules/.bin/archwarden` the pre-write hook resolves, because MCP
 /// adds no new installation requirement.
+/// `install-hooks --gemini-cli` puts everything Gemini CLI needs in its one
+/// settings file -- the three hooks, the MCP server, and `AGENTS.md` among the
+/// context files -- keeps what the user had there, says it is already done the
+/// second time, and on removal takes out what is archwarden's alone.
+#[test]
+fn install_hooks_wires_gemini_cli_in_its_settings() {
+    let dir = repo(&[
+        ("arch.config.json", r#"{"version":0,"rules":[]}"#),
+        (
+            ".gemini/settings.json",
+            r#"{
+  "theme": "Default",
+  "context": { "fileName": "CONTEXT.md" }
+}
+"#,
+        ),
+    ]);
+    let settings = dir.path().join(".gemini/settings.json");
+
+    archwarden()
+        .current_dir(dir.path())
+        .args(["install-hooks", "--gemini-cli"])
+        .assert()
+        .success()
+        .stdout(contains("installed the pre-write hook in"))
+        .stdout(contains("\n  archwarden hook gemini-cli\n"))
+        .stdout(contains("installed the MCP server in"))
+        .stdout(contains("\n  archwarden mcp\n"))
+        .stdout(contains("added AGENTS.md to context.fileName"));
+
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings).expect("read")).expect("JSON");
+    assert_eq!(written["theme"], "Default", "the user's settings stay");
+    assert_eq!(
+        written["hooks"]["BeforeTool"][0]["matcher"],
+        "write_file|replace"
+    );
+    for event in ["BeforeTool", "AfterAgent", "SessionStart"] {
+        assert!(
+            written["hooks"][event][0]["hooks"][0]["command"]
+                .as_str()
+                .is_some_and(|command| command.ends_with("archwarden hook gemini-cli")),
+            "{event}: {written}"
+        );
+    }
+    assert_eq!(written["mcpServers"]["archwarden"]["args"][0], "mcp");
+    assert_eq!(
+        written["context"]["fileName"],
+        serde_json::json!(["CONTEXT.md", "AGENTS.md"])
+    );
+
+    archwarden()
+        .current_dir(dir.path())
+        .args(["install-hooks", "--gemini-cli"])
+        .assert()
+        .success()
+        .stdout(contains("already in"))
+        .stdout(contains("hook gemini-cli\n").not())
+        .stdout(contains("archwarden mcp\n").not())
+        .stdout(contains("take effect").not());
+
+    // Only the server missing: it alone is installed, named, and the new
+    // session it needs is said -- a half-installed project is not "already".
+    let mut half: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings).expect("read")).expect("JSON");
+    half.as_object_mut().expect("object").remove("mcpServers");
+    std::fs::write(&settings, half.to_string()).expect("write");
+    archwarden()
+        .current_dir(dir.path())
+        .args(["install-hooks", "--gemini-cli"])
+        .assert()
+        .success()
+        .stdout(contains("the pre-write hook is already in"))
+        .stdout(contains("hook gemini-cli\n").not())
+        .stdout(contains("installed the MCP server in"))
+        .stdout(contains("\n  archwarden mcp\n"))
+        .stdout(contains("take effect"));
+
+    archwarden()
+        .current_dir(dir.path())
+        .args(["install-hooks", "--gemini-cli", "--remove"])
+        .assert()
+        .success()
+        .stdout(contains("removed the pre-write hook from"))
+        .stdout(contains("removed the MCP server from"))
+        .stdout(contains("left context.fileName"));
+    let left: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings).expect("read")).expect("JSON");
+    assert!(left.get("hooks").is_none(), "{left}");
+    assert!(left.get("mcpServers").is_none(), "{left}");
+    assert_eq!(left["theme"], "Default");
+    assert_eq!(
+        left["context"]["fileName"],
+        serde_json::json!(["CONTEXT.md", "AGENTS.md"])
+    );
+}
+
+/// Both harnesses in one run, each in its own files.
+#[test]
+fn install_hooks_wires_both_harnesses_at_once() {
+    let dir = repo(&[("arch.config.json", r#"{"version":0,"rules":[]}"#)]);
+
+    archwarden()
+        .current_dir(dir.path())
+        .args(["install-hooks", "--claude-code", "--gemini-cli"])
+        .assert()
+        .success();
+
+    let claude = std::fs::read_to_string(dir.path().join(".claude/settings.json")).expect("read");
+    let gemini = std::fs::read_to_string(dir.path().join(".gemini/settings.json")).expect("read");
+    assert!(claude.contains("archwarden hook claude-code"), "{claude}");
+    assert!(!claude.contains("gemini-cli"), "{claude}");
+    assert!(gemini.contains("archwarden hook gemini-cli"), "{gemini}");
+    assert!(!gemini.contains("claude-code"), "{gemini}");
+    assert!(dir.path().join(".mcp.json").is_file());
+}
+
+/// No harness named is a usage problem that names the ones there are.
+#[test]
+fn install_hooks_without_a_harness_names_the_harnesses() {
+    let dir = repo(&[("arch.config.json", r#"{"version":0,"rules":[]}"#)]);
+
+    archwarden()
+        .current_dir(dir.path())
+        .arg("install-hooks")
+        .assert()
+        .code(2)
+        .stderr(contains("--claude-code"))
+        .stderr(contains("--gemini-cli"));
+}
+
 #[test]
 fn install_hooks_writes_a_committable_mcp_json() {
     let dir = repo(&[("arch.config.json", MINIMAL)]);

@@ -205,8 +205,18 @@ fn run_harness(
         Command::Mcp => mcp(working_directory, output),
         Command::InstallHooks {
             claude_code,
+            gemini_cli,
             remove,
-        } => install_hooks(*claude_code, *remove, working_directory, output),
+        } => {
+            let harnesses: Vec<Harness> = [
+                (*claude_code, Harness::ClaudeCode),
+                (*gemini_cli, Harness::GeminiCli),
+            ]
+            .into_iter()
+            .filter_map(|(asked, harness)| asked.then_some(harness))
+            .collect();
+            install_hooks(&harnesses, *remove, working_directory, output)
+        }
         // Unreachable by construction: `run` sends only the three above. A
         // match arm rather than a panic, because a command routed here by
         // mistake should do nothing rather than take the process down.
@@ -2144,9 +2154,16 @@ mod tests {
             result.out
         );
 
-        let settings = guard.path().join(crate::hooks::CLAUDE_SETTINGS);
+        let settings = guard
+            .path()
+            .join(crate::command::Harness::ClaudeCode.protocol().settings);
         let written = std::fs::read_to_string(&settings).expect("the file exists");
-        assert!(written.contains(crate::hooks::HOOK_COMMAND), "{written}");
+        assert!(
+            written.contains(&crate::hooks::ours(
+                crate::command::Harness::ClaudeCode.protocol()
+            )),
+            "{written}"
+        );
     }
 
     /// A node project gets a command a harness can run, and is told which one.
@@ -2172,8 +2189,12 @@ mod tests {
             result.out
         );
 
-        let written = std::fs::read_to_string(guard.path().join(crate::hooks::CLAUDE_SETTINGS))
-            .expect("the file exists");
+        let written = std::fs::read_to_string(
+            guard
+                .path()
+                .join(crate::command::Harness::ClaudeCode.protocol().settings),
+        )
+        .expect("the file exists");
         assert!(
             written.contains("npx archwarden hook claude-code"),
             "{written}"
@@ -2191,7 +2212,7 @@ mod tests {
         assert_eq!(first.exit, Exit::Clean);
 
         let root = Utf8PathBuf::from_path_buf(guard.path().to_path_buf()).expect("UTF-8");
-        let settings = root.join(crate::hooks::CLAUDE_SETTINGS);
+        let settings = root.join(crate::command::Harness::ClaudeCode.protocol().settings);
         let before = std::fs::metadata(&settings)
             .and_then(|m| m.modified())
             .expect("mtime");
@@ -2223,9 +2244,16 @@ mod tests {
             removed.out
         );
 
-        let written = std::fs::read_to_string(root.join(crate::hooks::CLAUDE_SETTINGS))
-            .expect("the file is still there");
-        assert!(!written.contains(crate::hooks::HOOK_COMMAND), "{written}");
+        let written = std::fs::read_to_string(
+            root.join(crate::command::Harness::ClaudeCode.protocol().settings),
+        )
+        .expect("the file is still there");
+        assert!(
+            !written.contains(&crate::hooks::ours(
+                crate::command::Harness::ClaudeCode.protocol()
+            )),
+            "{written}"
+        );
 
         let again = run_at(&root, &["install-hooks", "--claude-code", "--remove"]);
         assert!(again.out.contains("no archwarden hook"), "{}", again.out);

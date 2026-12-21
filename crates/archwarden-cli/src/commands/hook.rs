@@ -98,37 +98,40 @@ pub(crate) fn hook(
     working_directory: &Utf8Path,
     output: &mut Output<'_>,
 ) -> Exit {
-    let Harness::ClaudeCode = harness;
-
     let mut payload = String::new();
     if std::io::Read::read_to_string(output.input, &mut payload).is_err() {
-        return unable(output, "the hook event could not be read from stdin");
+        return unable(
+            harness,
+            output,
+            "the hook event could not be read from stdin",
+        );
     }
 
     // One command, dispatching on what it was sent. Two commands would let a
     // hook be wired to the wrong event, and an answer to the wrong question is
     // a hook that reports nothing while looking installed.
-    match crate::hook::event(&payload) {
+    match crate::hook::event(harness, &payload) {
         crate::hook::Event::PreToolUse => {}
         crate::hook::Event::Stop => {
-            return stopped(location, working_directory, output);
+            return stopped(harness, location, working_directory, output);
         }
         crate::hook::Event::SessionStart => {
-            return session_started(location, working_directory, output);
+            return session_started(harness, location, working_directory, output);
         }
         // Not guessed at. A harness that grows an event this build has never
         // seen gets silence rather than a pre-write answer to a question that
         // was not one.
-        crate::hook::Event::Other => return allow(output),
+        crate::hook::Event::Other => return allow(harness, output),
     }
 
     let argument = match crate::hook::target(&payload) {
         crate::hook::Target::Path(path) => path,
         // The one silence that is correct: most tools write no file, and a
         // word about each would be a hook nobody keeps.
-        crate::hook::Target::NoFile => return allow(output),
+        crate::hook::Target::NoFile => return allow(harness, output),
         crate::hook::Target::Unreadable => {
             return unable(
+                harness,
                 output,
                 "the hook event was not in a shape archwarden could read",
             );
@@ -153,7 +156,7 @@ pub(crate) fn hook(
     let archwarden_api::Prepared { merged, compiled } =
         match archwarden_api::prepare(location, working_directory) {
             Ok(prepared) => prepared,
-            Err(error) => return unable(output, &crate::hook::unexamined(&error)),
+            Err(error) => return unable(harness, output, &crate::hook::unexamined(&error)),
         };
 
     // The harness's own root, from the payload it sent. When it differs from
@@ -172,7 +175,7 @@ pub(crate) fn hook(
         // reaching here means the path really is somewhere else. Which is a
         // fine thing for a write to be — and the hook still has to say that it
         // formed no opinion, rather than nodding.
-        Err(reason) => return unable(output, &reason),
+        Err(reason) => return unable(harness, output, &reason),
     };
 
     // The write, not the file. A `PreToolUse` hook is asked whether something
@@ -199,7 +202,7 @@ pub(crate) fn hook(
         &merged.root,
         &compiled,
         &path,
-        crate::hook::pending(&payload, &on_disk).as_deref(),
+        crate::hook::pending(harness, &payload, &on_disk).as_deref(),
     );
     let archwarden_api::single::Checked { single, fixing } = &checked;
 
@@ -223,7 +226,7 @@ pub(crate) fn hook(
         crate::hook::Decision::Note(crate::hook::explain(single, &reasons, &invocation))
     };
 
-    let _ = write!(output.out, "{}", crate::hook::respond(&decision));
+    let _ = write!(output.out, "{}", crate::hook::respond(harness, &decision));
     Exit::Clean
 }
 
@@ -244,6 +247,7 @@ pub(crate) fn hook(
 /// seconds on a large repository and say the same thing about files nobody
 /// touched.
 pub(crate) fn stopped(
+    harness: Harness,
     location: Location<'_>,
     working_directory: &Utf8Path,
     output: &mut Output<'_>,
@@ -260,7 +264,7 @@ pub(crate) fn stopped(
     let Ok(archwarden_api::Prepared { merged, compiled }) =
         archwarden_api::prepare(location, working_directory)
     else {
-        return allow(output);
+        return allow(harness, output);
     };
 
     // Files only, as git named them. The directories on the way are judged
@@ -270,10 +274,10 @@ pub(crate) fn stopped(
     let Ok(changed) = crate::changed::touched_files(&merged.root, "HEAD") else {
         // No git, a fresh repository with no commits, a detached state. None of
         // those is the user's problem at the end of a turn.
-        return allow(output);
+        return allow(harness, output);
     };
     if changed.is_empty() {
-        return allow(output);
+        return allow(harness, output);
     }
 
     let baseline = crate::baseline::Baseline::load(&merged.root).ok().flatten();
@@ -293,25 +297,26 @@ pub(crate) fn stopped(
     }
 
     if findings.is_empty() {
-        return allow(output);
+        return allow(harness, output);
     }
 
     let reasons = crate::report::Reasons::of(&compiled);
     let _ = write!(
         output.out,
         "{}",
-        crate::hook::respond(&crate::hook::Decision::Note(crate::hook::landed(
-            &findings, &reasons,
-        )))
+        crate::hook::respond(
+            harness,
+            &crate::hook::Decision::Note(crate::hook::landed(&findings, &reasons,))
+        )
     );
     Exit::Clean
 }
 
-pub(crate) fn allow(output: &mut Output<'_>) -> Exit {
+pub(crate) fn allow(harness: Harness, output: &mut Output<'_>) -> Exit {
     let _ = write!(
         output.out,
         "{}",
-        crate::hook::respond(&crate::hook::Decision::Allow)
+        crate::hook::respond(harness, &crate::hook::Decision::Allow)
     );
     Exit::Clean
 }
@@ -331,13 +336,14 @@ pub(crate) fn allow(output: &mut Output<'_>) -> Exit {
 ///
 /// Still permits. A hook that blocked because *it* could not do its job would
 /// be worse than no hook.
-pub(crate) fn unable(output: &mut Output<'_>, reason: &str) -> Exit {
+pub(crate) fn unable(harness: Harness, output: &mut Output<'_>, reason: &str) -> Exit {
     let _ = write!(
         output.out,
         "{}",
-        crate::hook::respond(&crate::hook::Decision::Note(format!(
-            "archwarden did not check this write: {reason}."
-        )))
+        crate::hook::respond(
+            harness,
+            &crate::hook::Decision::Note(format!("archwarden did not check this write: {reason}."))
+        )
     );
     Exit::Clean
 }
@@ -362,6 +368,7 @@ pub(crate) fn unable(output: &mut Output<'_>, reason: &str) -> Exit {
 /// rules, which is the sentence `CONFIG.md` calls the worst failure a linter
 /// has.
 pub(crate) fn session_started(
+    harness: Harness,
     location: Location<'_>,
     working_directory: &Utf8Path,
     output: &mut Output<'_>,
@@ -372,7 +379,7 @@ pub(crate) fn session_started(
             let _ = write!(
                 output.out,
                 "{}",
-                crate::hook::session(None, Some(&error.unreadable()))
+                crate::hook::session(harness, None, Some(&error.unreadable()))
             );
             return Exit::Clean;
         }
@@ -384,7 +391,7 @@ pub(crate) fn session_started(
     // gate that is not there is worse than saying nothing, and this is the one
     // case where silence is the honest answer rather than the ambiguous one.
     if map.is_empty() {
-        let _ = write!(output.out, "{}", crate::hook::session(None, None));
+        let _ = write!(output.out, "{}", crate::hook::session(harness, None, None));
         return Exit::Clean;
     }
 
@@ -392,7 +399,11 @@ pub(crate) fn session_started(
     let _ = write!(
         output.out,
         "{}",
-        crate::hook::session(Some(&archwarden_api::map::render(&map, &invocation)), None)
+        crate::hook::session(
+            harness,
+            Some(&archwarden_api::map::render(&map, &invocation)),
+            None,
+        )
     );
     Exit::Clean
 }
