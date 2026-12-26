@@ -227,6 +227,39 @@ mod tests {
         assert!(pairs("{}").is_empty());
     }
 
+    /// Issue #201. `every_call` reaches the compiled rule, is `false` when it
+    /// is left out, and is refused with nothing to ask of every call.
+    #[test]
+    fn every_call_compiles_and_needs_options() {
+        let compiled = |must_call: &str| {
+            compile_json(&format!(
+                r#"{{"version":0,"rules":[{{"type":"call-obligation","id":"cases",
+                    "level":"error","roots":["src"],"file_pattern":"\\.ts$",
+                    "must_call":{{"symbol":"defineUseCase","imported_from":"./define"{must_call}}}}}]}}"#
+            ))
+        };
+        let every_call_of = |must_call: &str| {
+            let config = compiled(must_call).expect("compiles");
+            match &config.rules().next().expect("one rule").kind {
+                CompiledRuleKind::CallObligation { every_call, .. } => *every_call,
+                other => panic!("{other:?}"),
+            }
+        };
+
+        assert!(every_call_of(
+            r#","with_options":["audit"],"every_call":true"#
+        ));
+        assert!(!every_call_of(r#","with_options":["audit"]"#));
+        assert!(matches!(
+            compiled(r#","every_call":true"#),
+            Err(CompileError::EveryCallWithNoOptions { rule }) if rule.as_str() == "cases"
+        ));
+        assert!(matches!(
+            compiled(r#","with_options":[],"every_call":true"#),
+            Err(CompileError::EveryCallWithNoOptions { .. })
+        ));
+    }
+
     /// Issue #144. The third narrowing axis, and it has to survive the
     /// compile: a rule that asked for it and got `None` would apply to every
     /// file in its scope, which is the opposite of what was written.

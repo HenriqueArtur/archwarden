@@ -102,6 +102,19 @@ pub struct MustCall {
     /// about.
     #[serde(default, skip_serializing_if = "WithOptions::is_empty")]
     pub with_options: WithOptions,
+    /// Ask `with_options` of every call to the symbol, not of one.
+    ///
+    /// Without it, one call carrying the options satisfies the file -- which is
+    /// the question issue #164 asked, about a suite where the call is made once.
+    /// A file declaring three routes, each a `useCaseRoute({ ... })`, asks a
+    /// different one: whether *each* declares its `doc`. With it, every call
+    /// short of the options is a finding of its own, at its call site.
+    /// Issue #201.
+    ///
+    /// Refused without `with_options`: every call carrying nothing in
+    /// particular is the rule with the field left out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub every_call: bool,
 }
 
 /// The options a required call must carry.
@@ -180,6 +193,7 @@ mod tests {
             symbol: "factory".to_owned(),
             imported_from: "m".to_owned(),
             with_options: WithOptions::default(),
+            every_call: false,
         };
         assert!(bare.with_options.is_empty());
         assert_eq!(
@@ -195,6 +209,16 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&asking).expect("serialises"),
             r#"{"symbol":"factory","imported_from":"m","with_options":["PAY_IN_MEMORY"]}"#
+        );
+
+        // `every_call` the same way: written only when it is set. Issue #201.
+        let every = MustCall {
+            every_call: true,
+            ..asking
+        };
+        assert_eq!(
+            serde_json::to_string(&every).expect("serialises"),
+            r#"{"symbol":"factory","imported_from":"m","with_options":["PAY_IN_MEMORY"],"every_call":true}"#
         );
     }
 

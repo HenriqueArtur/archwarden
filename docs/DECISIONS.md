@@ -17,6 +17,54 @@ Consequences: what this locks us into or unlocks.
 
 ---
 
+### 45 — `every_call` reports each call, and the baseline still holds a file
+Status: accepted.
+Context: issue #201. A repository whose entry points are declarative factories
+-- `defineUseCase({ name, permission, audit, run })`, `useCaseRoute({ ... })` --
+decided every definition declares its `audit`, and every exposed route its
+`doc`. `with_options` (decision 33) answers *some call in the file carries
+them*, which is what the suite it was built for asked; for a file of three
+routes it lets the first answer for the other two. The repository kept two
+hand-written lints, each with its own parser and its own baseline file, to ask
+the stronger question.
+Decision: `must_call.every_call`, off by default. With it, each call to the
+symbol short of the options is its own finding, with the call's span and the
+first key that call is missing. Without `with_options` it is refused at
+compile: every call carrying nothing in particular is the rule without it.
+**One finding per call, not per file.** The call is the unit being judged, and
+"this file has a call without `doc`" sends the reader through every call in it
+to find which.
+**The baseline is not changed.** It identifies an accepted finding by rule and
+path, and a file with three short calls is one entry, kept until the last is
+fixed. A new short call in a file already accepted is accepted with it -- the
+case `baseline.rs` already states for "breaking differently at the same path
+under the same rule". That is coarser than a lint keyed by use case name, and
+it is the same coarseness every other rule has; a per-call identity would make
+a moved call read as a new violation, which is the churn the path-only identity
+exists to avoid.
+Alternatives:
+- **Make every call the default.** Simpler to explain, and it changes what
+  every existing `with_options` rule reports, on the day of an upgrade, for a
+  file whose second call was never meant to carry the options -- a spec calling
+  the factory once for setup and once inside a test of the factory itself.
+- **`require_keys`, the field the issue proposed.** It is `with_options` under a
+  second name, and two fields that mean one thing are two things to keep in
+  agreement. The new question is the quantifier, so that is the field.
+- **An argument index** (`"argument": 0`). The keys are already read from every
+  object literal a call is given, because which position the bag sits in is a
+  detail of the callee's signature (decision 33). No case needs to tell two bags
+  of one call apart.
+- **A separate finding for an argument that is not a literal.** It is already
+  reported, as the first key it does not carry, and the remedy is the same: write
+  the object at the call. A second variant would be a second sentence for one
+  fix.
+Consequences: the reported repository's two lints reduce to two rules and the
+one baseline; what those lints did with git -- "a file you touched has to
+leave the baseline in the same pull request" -- stays theirs, since a linter
+answers about a tree, not about a diff.
+
+---
+
 ### 44 — Antigravity gets no end-of-turn hook
 Status: accepted.
 Context: the end-of-turn hook (issue #61) is where a rule about a group of files

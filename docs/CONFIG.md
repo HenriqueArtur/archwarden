@@ -1026,6 +1026,17 @@ would be harder to trust than one that is never asked.
 Cross-file analysis is out of scope for v0 — the obligation must be satisfied
 within the file itself.
 
+When the call alone is not the statement, `must_call.with_options` names the
+object keys it has to carry, and `must_call.every_call: true` asks them of every
+call rather than one — a file of three `useCaseRoute({ ... })` calls, each owing
+its own `doc`. `RULES.md` section 9 has both. **Refused**: `every_call` with no
+`with_options`, which would ask nothing of every call:
+
+```text
+rule `x`: `must_call.every_call` asks `with_options` of every call, and this rule
+names no options. …
+```
+
 ### No passthrough
 
 ```json

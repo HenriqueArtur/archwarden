@@ -804,6 +804,7 @@ fn requirements(kind: &CompiledRuleKind, rust: bool) -> Vec<String> {
             symbol,
             imported_from,
             with_options,
+            every_call,
             except,
         } => {
             // One sentence about one call: appending rather than adding a
@@ -812,13 +813,14 @@ fn requirements(kind: &CompiledRuleKind, rust: bool) -> Vec<String> {
             // Issue #184.
             let mut line = format!(
                 "files matching `{}` must call `{symbol}`, imported from \
-                 `{imported_from}`{}",
+                 `{imported_from}`{}{}",
                 file_pattern.as_str(),
                 passing(
                     with_options
                         .iter()
                         .map(|(key, value)| (key, value.as_ref()))
-                )
+                ),
+                on_every_call(*every_call)
             );
             if !except.is_empty() {
                 let _ = write!(line, ", except {}", join(except.patterns()));
@@ -845,6 +847,14 @@ pub fn passing<'a>(options: impl Iterator<Item = (&'a String, Option<&'a String>
         return String::new();
     }
     format!(", passing {}", named.join(" and "))
+}
+
+/// `, on every call` when a rule asks its options of every call, and nothing
+/// otherwise: an agent writing the second call in a file has to know the first
+/// one does not answer for it. Issue #201.
+#[must_use]
+pub fn on_every_call(every_call: bool) -> &'static str {
+    if every_call { ", on every call" } else { "" }
 }
 
 fn declared_as(kind: &KindFilter) -> String {
@@ -1401,6 +1411,7 @@ mod tests {
                 symbol: "Event.save".to_owned(),
                 imported_from: "@org/events".to_owned(),
                 with_options: Vec::new(),
+                every_call: false,
                 except: archwarden_core::glob::PathSet::default(),
             },
             CompiledRuleKind::ExportShape(archwarden_core::compiled::ExportShape {
@@ -2005,6 +2016,7 @@ mod tests {
                 symbol: "can".to_owned(),
                 imported_from: "@org/http/can".to_owned(),
                 with_options: Vec::new(),
+                every_call: false,
                 except: PathSet::compile([
                     "apps/api/src/http/Auth/**".to_owned(),
                     "apps/api/src/http/User/me/get.ts".to_owned(),
@@ -2041,6 +2053,7 @@ mod tests {
                     ("PAY_IN_MEMORY".to_owned(), None),
                     ("strict".to_owned(), Some("true".to_owned())),
                 ],
+                every_call: false,
                 except: archwarden_core::glob::PathSet::default(),
             },
         )]);
@@ -2048,6 +2061,33 @@ mod tests {
         let markdown = sentences(&config, None, &[]);
         assert!(
             markdown.contains("passing `PAY_IN_MEMORY` and `strict: true`"),
+            "{markdown}"
+        );
+        assert!(!markdown.contains("every call"), "{markdown}");
+    }
+
+    /// Issue #201. When every call has to carry them, the sentence says so: an
+    /// agent adding a second call to the file has to know the first does not
+    /// answer for it.
+    #[test]
+    fn a_call_obligation_asked_of_every_call_says_so() {
+        let config = config(vec![rule(
+            "every-use-case-declares-its-audit",
+            None,
+            &["src"],
+            CompiledRuleKind::CallObligation {
+                file_pattern: Pattern::compile(r"\.ts$").expect("valid"),
+                symbol: "defineUseCase".to_owned(),
+                imported_from: "./define".to_owned(),
+                with_options: vec![("audit".to_owned(), None)],
+                every_call: true,
+                except: archwarden_core::glob::PathSet::default(),
+            },
+        )]);
+
+        let markdown = sentences(&config, None, &[]);
+        assert!(
+            markdown.contains("imported from `./define`, passing `audit`, on every call"),
             "{markdown}"
         );
     }
@@ -2180,6 +2220,7 @@ mod tests {
                     symbol: "Event.save".to_owned(),
                     imported_from: "@org/domain/event".to_owned(),
                     with_options: Vec::new(),
+                    every_call: false,
                     except: archwarden_core::glob::PathSet::default(),
                 },
             ),

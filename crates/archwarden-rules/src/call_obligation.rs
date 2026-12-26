@@ -35,6 +35,7 @@ pub struct CallObligationEngine {
     symbol: String,
     imported_from: String,
     with_options: Vec<(String, Option<String>)>,
+    every_call: bool,
     except: archwarden_core::glob::PathSet,
 }
 
@@ -49,6 +50,7 @@ impl CallObligationEngine {
             symbol,
             imported_from,
             with_options,
+            every_call,
             except,
         } = &rule.kind
         else {
@@ -61,6 +63,7 @@ impl CallObligationEngine {
             symbol,
             imported_from,
             with_options,
+            *every_call,
             except,
         ))
     }
@@ -78,6 +81,7 @@ impl CallObligationEngine {
         symbol: &str,
         imported_from: &str,
         with_options: &[(String, Option<String>)],
+        every_call: bool,
         except: &archwarden_core::glob::PathSet,
     ) -> Self {
         Self {
@@ -89,6 +93,7 @@ impl CallObligationEngine {
             symbol: symbol.to_owned(),
             imported_from: imported_from.to_owned(),
             with_options: with_options.to_vec(),
+            every_call,
             except: except.clone(),
         }
     }
@@ -155,15 +160,10 @@ impl CallObligationEngine {
     fn option_no_call_carries(&self, facts: &FileFacts) -> Option<&(String, Option<String>)> {
         let satisfying = |call: &&CallFact| {
             call.callee == self.symbol
-                && self.with_options.iter().all(|(key, wanted)| {
-                    call.options.iter().any(|option| {
-                        option.key == *key
-                            && match wanted {
-                                Some(value) => option.value.as_deref() == Some(value.as_str()),
-                                None => true,
-                            }
-                    })
-                })
+                && self
+                    .with_options
+                    .iter()
+                    .all(|(key, wanted)| carries(call, key, wanted.as_deref()))
         };
 
         if facts.calls.iter().any(|call| satisfying(&call)) {
@@ -185,16 +185,38 @@ impl CallObligationEngine {
             });
 
         self.with_options.iter().find(|(key, wanted)| {
-            !closest.is_some_and(|call| {
-                call.options.iter().any(|option| {
-                    option.key == *key
-                        && match wanted {
-                            Some(value) => option.value.as_deref() == Some(value.as_str()),
-                            None => true,
-                        }
-                })
-            })
+            !closest.is_some_and(|call| carries(call, key, wanted.as_deref()))
         })
+    }
+
+    /// Every call to the symbol short of the options, each a finding at its
+    /// own call site naming the first key that call is missing. Issue #201.
+    ///
+    /// One finding per call rather than one per file: the file is not the unit
+    /// being judged, and "this file has a call without `doc`" sends the reader
+    /// to look through every call in it to find which.
+    fn calls_short_of_the_options(&self, path: &RepoRelPath, facts: &FileFacts) -> Vec<Finding> {
+        facts
+            .calls
+            .iter()
+            .filter(|call| call.callee == self.symbol)
+            .filter_map(|call| {
+                let (option, value) = self
+                    .with_options
+                    .iter()
+                    .find(|(key, wanted)| !carries(call, key, wanted.as_deref()))?;
+                let mut finding = self.finding(
+                    path,
+                    Observed::RequiredCallOptionMissing {
+                        symbol: self.symbol.clone(),
+                        option: option.clone(),
+                        value: value.clone(),
+                    },
+                );
+                finding.span = Some(call.span);
+                Some(finding)
+            })
+            .collect()
     }
 
     fn expectation(&self) -> Expectation {
@@ -209,6 +231,7 @@ impl CallObligationEngine {
                     value: value.clone(),
                 })
                 .collect(),
+            every_call: self.every_call,
         }
     }
 
@@ -276,6 +299,10 @@ impl RuleEngine for CallObligationEngine {
             )];
         }
 
+        if self.calls_the_symbol(facts) && self.every_call {
+            return self.calls_short_of_the_options(ctx.path, facts);
+        }
+
         if self.calls_the_symbol(facts) {
             // The call is there. Whether it says what the rule asks it to say
             // is a different question, and a different place to send the
@@ -310,6 +337,22 @@ impl RuleEngine for CallObligationEngine {
     }
 }
 
+/// Whether a call carries an option: the key, holding the value when one is
+/// wanted.
+///
+/// A value the reader cannot see does not satisfy a wanted one. The fact
+/// records it as absent rather than guessed, and treating absent as a match
+/// would have the rule pass on a call it cannot read.
+fn carries(call: &CallFact, key: &str, wanted: Option<&str>) -> bool {
+    call.options.iter().any(|option| {
+        option.key == key
+            && match wanted {
+                Some(value) => option.value.as_deref() == Some(value),
+                None => true,
+            }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use archwarden_core::{facts::CallOption, traits::Exists};
@@ -337,6 +380,7 @@ mod tests {
                 symbol: symbol.to_owned(),
                 imported_from: "x".to_owned(),
                 with_options: Vec::new(),
+                every_call: false,
                 except: archwarden_core::glob::PathSet::default(),
             }
             .root()
@@ -377,6 +421,7 @@ mod tests {
                 symbol: "Event.save".to_owned(),
                 imported_from: "@flowmaatik/domain/event".to_owned(),
                 with_options: Vec::new(),
+                every_call: false,
                 except: archwarden_core::glob::PathSet::default(),
             },
         }
@@ -565,6 +610,119 @@ mod tests {
         }
     }
 
+    /// The same rule, asking it of every call. Issue #201.
+    fn engine_wanting_on_every_call(options: &[(&str, Option<&str>)]) -> CallObligationEngine {
+        let mut rule = rule();
+        if let CompiledRuleKind::CallObligation {
+            with_options,
+            every_call,
+            ..
+        } = &mut rule.kind
+        {
+            *with_options = options
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), value.map(str::to_owned)))
+                .collect();
+            *every_call = true;
+        }
+        CallObligationEngine::from_rule(&rule).expect("a call-obligation rule")
+    }
+
+    /// A call to the symbol at `start`, carrying these keys.
+    fn call_at(start: u32, keys: &[&str]) -> CallFact {
+        CallFact {
+            arguments: Vec::new(),
+            options: keys.iter().map(|key| CallOption::present(key)).collect(),
+            callee: "Event.save".to_owned(),
+            span: Span::new(start, start + 20),
+        }
+    }
+
+    /// Issue #201. With `every_call`, one call carrying the options does not
+    /// answer for the others: each call short of them is a finding of its own,
+    /// at its own call site, naming what that call is missing.
+    #[test]
+    fn with_every_call_each_call_short_of_the_options_is_its_own_finding() {
+        let engine = engine_wanting_on_every_call(&[("audit", None), ("doc", None)]);
+        let mut facts = facts(EVENT, &[]);
+        facts.calls = vec![
+            call_at(100, &["audit", "doc"]),
+            call_at(200, &["doc"]),
+            call_at(300, &["audit"]),
+        ];
+
+        let reported = check(&engine, &facts);
+        let seen: Vec<(Option<Span>, &Observed)> =
+            reported.iter().map(|f| (f.span, &f.observed)).collect();
+        assert_eq!(
+            seen,
+            [
+                (
+                    Some(Span::new(200, 220)),
+                    &Observed::RequiredCallOptionMissing {
+                        symbol: "Event.save".to_owned(),
+                        option: "audit".to_owned(),
+                        value: None,
+                    }
+                ),
+                (
+                    Some(Span::new(300, 320)),
+                    &Observed::RequiredCallOptionMissing {
+                        symbol: "Event.save".to_owned(),
+                        option: "doc".to_owned(),
+                        value: None,
+                    }
+                ),
+            ],
+            "{reported:?}"
+        );
+    }
+
+    /// Every call carrying them is a file the rule is satisfied with, and
+    /// another callee in the file is not one of the calls it asks about.
+    #[test]
+    fn with_every_call_a_file_whose_calls_all_carry_them_passes() {
+        let engine = engine_wanting_on_every_call(&[("audit", None)]);
+        let mut facts = facts(EVENT, &[]);
+        facts.calls = vec![call_at(100, &["audit"]), call_at(200, &["audit"])];
+        facts.calls.push(CallFact {
+            callee: "somethingElse".to_owned(),
+            ..call_at(300, &[])
+        });
+
+        assert!(check(&engine, &facts).is_empty());
+    }
+
+    /// The call still has to be there: `every_call` is about the calls a file
+    /// makes, and a file making none is the finding it always was.
+    #[test]
+    fn with_every_call_a_file_with_no_call_is_still_reported_for_it() {
+        let engine = engine_wanting_on_every_call(&[("audit", None)]);
+
+        let reported = check(&engine, &facts(EVENT, &[]));
+        assert_eq!(
+            reported.iter().map(|f| &f.observed).collect::<Vec<_>>(),
+            [&Observed::RequiredCallMissing {
+                symbol: "Event.save".to_owned()
+            }]
+        );
+    }
+
+    /// What every surface tells a reader the rule wants says it is every call,
+    /// and a rule that does not ask says nothing new.
+    #[test]
+    fn the_expectation_says_when_it_is_every_call() {
+        let every = engine_wanting_on_every_call(&[("audit", None)]);
+        let one = engine_wanting(&[("audit", None)]);
+
+        let every_call_of = |engine: &CallObligationEngine| match engine.expectation() {
+            Expectation::RequiredCall { every_call, .. } => every_call,
+            other => panic!("{other:?}"),
+        };
+        assert!(every_call_of(&every));
+        assert!(!every_call_of(&one));
+    }
+
     /// One call has to carry all of them. Two calls each carrying half is two
     /// calls, and the rule is a sentence about one.
     #[test]
@@ -684,6 +842,7 @@ mod tests {
                 symbol: "Event.save".to_owned(),
                 imported_from: "@flowmaatik/domain/event".to_owned(),
                 with_options: Vec::new(),
+                every_call: false,
             }
         );
     }
@@ -793,6 +952,7 @@ mod tests {
                 symbol: "saveEvent".to_owned(),
                 imported_from: "@flowmaatik/domain/event".to_owned(),
                 with_options: Vec::new(),
+                every_call: false,
                 except: archwarden_core::glob::PathSet::default(),
             },
             ..rule()
@@ -877,6 +1037,7 @@ mod tests {
                 symbol: "Event.save".to_owned(),
                 imported_from: "@flowmaatik/domain/event".to_owned(),
                 with_options: Vec::new(),
+                every_call: false,
             }]
         );
     }

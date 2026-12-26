@@ -140,6 +140,11 @@ pub struct CallObligation {
     /// the way it would be written. Issue #164.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub with_options: Vec<String>,
+    /// Whether every call to it has to carry them, not one. An agent writing a
+    /// second call into the file has to know the first does not answer for
+    /// it. Absent when it is not. Issue #201.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub every_call: bool,
 }
 
 /// What may live inside a directory.
@@ -181,10 +186,12 @@ fn obligation(
     symbol: String,
     imported_from: String,
     with_options: Vec<archwarden_core::finding::RequiredOption>,
+    every_call: bool,
 ) -> CallObligation {
     CallObligation {
         symbol,
         imported_from,
+        every_call,
         with_options: with_options
             .into_iter()
             .map(|option| match option.value {
@@ -195,6 +202,13 @@ fn obligation(
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one arm per expectation, each a push into the shape. It is a \
+              table: the exhaustive match is what makes an expectation added \
+              without a place in the scaffold fail to build, and splitting the \
+              arms would put some where the match no longer names them"
+)]
 fn absorb(shape: &mut Scaffold, expectation: Expectation) {
     match expectation {
         Expectation::RequiredExport {
@@ -261,9 +275,15 @@ fn absorb(shape: &mut Scaffold, expectation: Expectation) {
             symbol,
             imported_from,
             with_options,
-        } => shape
-            .call_obligations
-            .push(obligation(symbol, imported_from, with_options)),
+            every_call,
+        } => {
+            shape.call_obligations.push(obligation(
+                symbol,
+                imported_from,
+                with_options,
+                every_call,
+            ));
+        }
         Expectation::FilenamePattern { patterns } => shape.filename_patterns.extend(patterns),
         // Into the same list as a spec sibling: for someone about to write the
         // file the two are one instruction, "create this too", and the reason
@@ -731,6 +751,7 @@ mod tests {
                 symbol: "Event.save".to_owned(),
                 imported_from: "@org/domain/event".to_owned(),
                 with_options: Vec::new(),
+                every_call: false,
                 except: archwarden_core::glob::PathSet::default(),
             },
         )]);
@@ -765,6 +786,7 @@ mod tests {
                     ("PAY_IN_MEMORY".to_owned(), None),
                     ("strict".to_owned(), Some("true".to_owned())),
                 ],
+                every_call: false,
                 except: archwarden_core::glob::PathSet::default(),
             },
         )]);
@@ -778,6 +800,43 @@ mod tests {
                 .map(|c| c.with_options.as_slice()),
             Some(["PAY_IN_MEMORY".to_owned(), "strict: true".to_owned()].as_slice())
         );
+        assert_eq!(
+            shape.call_obligations.first().map(|c| c.every_call),
+            Some(false)
+        );
+    }
+
+    /// Issue #201. Whether every call has to carry them reaches the shape, and
+    /// is left out of the JSON when it is not asked.
+    #[test]
+    fn a_call_obligation_asked_of_every_call_says_so_in_the_shape() {
+        let shape = shape_of(vec![rule(
+            "every-use-case-declares-its-audit",
+            &["src/*"],
+            CompiledRuleKind::CallObligation {
+                file_pattern: Pattern::compile(r"^create-client\.use-case\.ts$")
+                    .expect("valid pattern"),
+                symbol: "defineUseCase".to_owned(),
+                imported_from: "./define".to_owned(),
+                with_options: vec![("audit".to_owned(), None)],
+                every_call: true,
+                except: archwarden_core::glob::PathSet::default(),
+            },
+        )]);
+
+        let obligation = shape.call_obligations.first().expect("one obligation");
+        assert!(obligation.every_call);
+        let json = serde_json::to_value(obligation).expect("serialises");
+        assert_eq!(json["every_call"], true, "{json}");
+
+        let not_asked = CallObligation {
+            symbol: obligation.symbol.clone(),
+            imported_from: obligation.imported_from.clone(),
+            with_options: obligation.with_options.clone(),
+            every_call: false,
+        };
+        let json = serde_json::to_value(&not_asked).expect("serialises");
+        assert!(json.get("every_call").is_none(), "{json}");
     }
 
     /// A filename constraint reaches the shape, because an agent scaffolding a

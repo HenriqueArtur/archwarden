@@ -342,6 +342,18 @@ pub enum CompileError {
         entry: String,
     },
 
+    /// A `call-obligation` asks something of every call and names nothing to ask.
+    #[error(
+        "rule `{rule}`: `must_call.every_call` asks `with_options` of every call, \
+         and this rule names no options. Every call carrying nothing in \
+         particular is the rule without the field; add the keys each call has \
+         to carry, or remove `every_call`."
+    )]
+    EveryCallWithNoOptions {
+        /// The rule.
+        rule: RuleId,
+    },
+
     /// A `spec-pair` `spec_dirs` entry is not a single directory name.
     #[error(
         "rule `{rule}`: `spec_dirs` takes directory names, and `{entry}` is a \

@@ -10,8 +10,8 @@ use super::{
     error::CompileError,
     fields::{
         annotation, check_document_template, check_template, companion, directive_filter,
-        export_kind, globs, import_filter, pattern, reachable_key, require_name, spec_dirs,
-        spec_markers,
+        every_call, export_kind, globs, import_filter, pattern, reachable_key, require_name,
+        spec_dirs, spec_markers,
     },
     scope::{Modules, compile_scope},
 };
@@ -242,6 +242,7 @@ pub(super) fn compile_rule(
             symbol: r.must_call.symbol.clone(),
             imported_from: r.must_call.imported_from.clone(),
             with_options: r.must_call.with_options.pairs(),
+            every_call: every_call(&id, &r.must_call)?,
             except: globs(&id, "except", &r.except)?,
         },
     };
