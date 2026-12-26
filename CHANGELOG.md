@@ -17,6 +17,11 @@ saying so.
 
 ## [Unreleased]
 
+## [0.40.0] — 2026-12-26
+
+**A call-obligation can ask its options of every call.** Opt-in, so nothing an
+existing config reports changes (decision 45).
+
 ### Added
 
 - **`must_call.every_call` — the options asked of every call, not of one.**
@@ -3375,7 +3380,8 @@ the second towards reporting less.
 
 ---
 
-[Unreleased]: https://github.com/HenriqueArtur/archwarden/compare/v0.39.0...HEAD
+[Unreleased]: https://github.com/HenriqueArtur/archwarden/compare/v0.40.0...HEAD
+[0.40.0]: https://github.com/HenriqueArtur/archwarden/compare/v0.39.0...v0.40.0
 [0.39.0]: https://github.com/HenriqueArtur/archwarden/compare/v0.38.0...v0.39.0
 [0.38.0]: https://github.com/HenriqueArtur/archwarden/compare/v0.37.0...v0.38.0
 [0.37.0]: https://github.com/HenriqueArtur/archwarden/compare/v0.36.0...v0.37.0
