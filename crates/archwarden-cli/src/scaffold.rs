@@ -194,8 +194,9 @@ fn render_calls(shape: &Scaffold, out: &mut dyn std::io::Write) {
         if !obligation.with_options.is_empty() {
             let _ = writeln!(
                 out,
-                "      passing {{ {} }}",
-                obligation.with_options.join(", ")
+                "      passing {{ {} }}{}",
+                obligation.with_options.join(", "),
+                archwarden_api::guide::on_every_call(obligation.every_call)
             );
         }
     }
@@ -561,6 +562,7 @@ mod tests {
                         ("PAY_IN_MEMORY".to_owned(), None),
                         ("strict".to_owned(), Some("true".to_owned())),
                     ],
+                    every_call: false,
                     except: archwarden_core::glob::PathSet::default(),
                 },
             )],
@@ -572,6 +574,32 @@ mod tests {
                 "    FactoryMockDependencies — imported from ../test/factories\n\
                  \x20     passing { PAY_IN_MEMORY, strict: true }\n"
             ),
+            "{text}"
+        );
+    }
+
+    /// Issue #201. A rule asking it of every call says so on the same line.
+    #[test]
+    fn a_call_obligation_asked_of_every_call_says_so_under_it() {
+        let text = rendered(
+            vec![rule(
+                "every-use-case-declares-its-audit",
+                &["src/*"],
+                CompiledRuleKind::CallObligation {
+                    file_pattern: Pattern::compile(r"^create-client\.use-case\.ts$")
+                        .expect("valid pattern"),
+                    symbol: "defineUseCase".to_owned(),
+                    imported_from: "./define".to_owned(),
+                    with_options: vec![("audit".to_owned(), None)],
+                    every_call: true,
+                    except: archwarden_core::glob::PathSet::default(),
+                },
+            )],
+            crate::report::Format::Text,
+        );
+
+        assert!(
+            text.contains("      passing { audit }, on every call\n"),
             "{text}"
         );
     }

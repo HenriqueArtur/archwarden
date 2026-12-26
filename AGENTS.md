@@ -739,7 +739,7 @@ rather than left out — an unchecked rule has to be visible as unchecked.
 | `pair` | does the file that goes with this one exist? | creating the companion `scaffold` names |
 | `spec-pair` | is there a test for it? | creating the sibling `.spec.ts` — **write it, do not leave it empty** if `non_empty_spec` is true. On a `.rs` file the test goes **inside** the file |
 | `import-boundary` | may this layer import that one — or that *dependency*? | importing through whatever `except` allows, or not at all |
-| `call-obligation` | does this file call the required symbol? | calling it **anywhere in the file**, including from a local helper |
+| `call-obligation` | does this file call the required symbol? | calling it **anywhere in the file**, including from a local helper, with the keys `scaffold` lists written in an object literal at the call — not through a spread or a variable. When the rule says **every call**, each call to it carries them |
 | `no-passthrough` | does this file add anything of its own? | writing something here, or deleting the file and importing what it forwards |
 
 Two details that decide most cases:

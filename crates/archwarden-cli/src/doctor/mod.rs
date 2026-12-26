@@ -2224,6 +2224,7 @@ mod tests {
                     symbol: "Event.save".to_owned(),
                     imported_from: "@org/domain/event".to_owned(),
                     with_options: Vec::new(),
+                    every_call: false,
                     except: archwarden_core::glob::PathSet::default(),
                 },
             )]),
@@ -2252,6 +2253,7 @@ mod tests {
                 symbol: "Event.save".to_owned(),
                 imported_from: "@org/domain/event".to_owned(),
                 with_options: Vec::new(),
+                every_call: false,
                 except: archwarden_core::glob::PathSet::compile([
                     "src/auth/**".to_owned(),
                     "src/login/**".to_owned(),
@@ -2305,6 +2307,7 @@ mod tests {
                     symbol: "Event.save".to_owned(),
                     imported_from: module.to_owned(),
                     with_options: Vec::new(),
+                    every_call: false,
                     except: archwarden_core::glob::PathSet::default(),
                 },
             )])
@@ -2346,6 +2349,7 @@ mod tests {
                     symbol: "Event.save".to_owned(),
                     imported_from: "@org/domain/event".to_owned(),
                     with_options: Vec::new(),
+                    every_call: false,
                     except: archwarden_core::glob::PathSet::default(),
                 },
             )]),

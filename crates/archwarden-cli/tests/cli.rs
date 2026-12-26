@@ -4705,6 +4705,113 @@ fn a_call_obligation_exempts_the_files_it_names_and_no_other() {
         .stdout(contains("`src/http/Auth/**`").not());
 }
 
+/// Issue #201, end to end, with the three shapes the issue names. Every call
+/// to the factory declares its `audit`: written in the literal, not hidden in
+/// a spread, and not handed over as a variable nobody can read. With
+/// `every_call`, the call that does it does not answer for the ones beside it.
+#[test]
+fn every_call_to_a_factory_has_to_declare_its_keys() {
+    let config = |every_call: &str| {
+        format!(
+            r#"{{"version":0,"rules":[
+                {{"type":"call-obligation","id":"every-use-case-declares-its-audit",
+                 "level":"error","roots":["src/**"],"file_pattern":"\\.ts$",
+                 "when_importing":["src/define.ts"],
+                 "must_call":{{"symbol":"defineUseCase","imported_from":"./define",
+                              "with_options":["audit"]{every_call}}}}}]}}"#
+        )
+    };
+    let source = "import { defineUseCase } from \"./define\";\n\
+                  export const A = defineUseCase({ name: \"A\", audit: { kind: \"read\" } });\n\
+                  export const B = defineUseCase({ ...base, name: \"B\" });\n\
+                  export const C = defineUseCase(definition);\n";
+    let every_call = config(r#","every_call":true"#);
+    let dir = repo(&[
+        ("arch.config.json", every_call.as_str()),
+        (
+            "src/define.ts",
+            "export function defineUseCase(d) { return d; }\n",
+        ),
+        ("src/cases.ts", source),
+    ]);
+
+    let output = archwarden()
+        .current_dir(dir.path())
+        .args(["check", "--format", "json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .stdout
+        .clone();
+    let report: serde_json::Value = serde_json::from_slice(&output).expect("JSON");
+    let starts: Vec<u64> = report["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .map(|finding| {
+            assert_eq!(finding["observed"]["option"], "audit", "{finding}");
+            finding["span"]["start"].as_u64().expect("a call site")
+        })
+        .collect();
+    let at = |call: &str| u64::try_from(source.find(call).expect("in the source")).expect("small");
+    assert_eq!(
+        starts,
+        [
+            at("defineUseCase({ ...base"),
+            at("defineUseCase(definition)")
+        ],
+        "the spread and the variable, each at its own call: {report}"
+    );
+
+    // Without the field, the one call carrying it is enough, as it always was.
+    std::fs::write(dir.path().join("arch.config.json"), config("")).expect("write");
+    archwarden()
+        .current_dir(dir.path())
+        .arg("check")
+        .assert()
+        .success();
+
+    // And with it, the fix is every call.
+    std::fs::write(dir.path().join("arch.config.json"), &every_call).expect("write");
+    std::fs::write(
+        dir.path().join("src/cases.ts"),
+        source
+            .replace("...base, name", "...base, audit: { kind: \"write\" }, name")
+            .replace(
+                "(definition)",
+                "({ name: \"C\", audit: { kind: \"read\" } })",
+            ),
+    )
+    .expect("write");
+    archwarden()
+        .current_dir(dir.path())
+        .arg("check")
+        .assert()
+        .success();
+}
+
+/// A rule asking something of every call and naming nothing to ask is refused,
+/// with the field to remove or the keys to add.
+#[test]
+fn every_call_with_no_options_is_refused() {
+    let dir = repo(&[(
+        "arch.config.json",
+        r#"{"version":0,"rules":[
+            {"type":"call-obligation","id":"nothing-to-ask","level":"error",
+             "roots":["src/**"],"file_pattern":"\\.ts$",
+             "must_call":{"symbol":"f","imported_from":"./f","every_call":true}}]}"#,
+    )]);
+
+    archwarden()
+        .current_dir(dir.path())
+        .arg("check")
+        .assert()
+        .failure()
+        .stderr(contains("nothing-to-ask"))
+        .stderr(contains("every_call"))
+        .stderr(contains("with_options"));
+}
+
 /// The reported case, end to end. Two sibling files, one importing the HTTP
 /// connection and one not, and a rule that must catch exactly the first.
 #[test]

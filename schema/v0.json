@@ -1937,6 +1937,10 @@
         "with_options": {
           "description": "Options the call must carry, when the call alone is not the statement.\n\nSee [`WithOptions`]. Leave it out and the rule is exactly what it was:\nthe symbol is imported and called, and what it is given is not asked\nabout.",
           "$ref": "#/$defs/WithOptions"
+        },
+        "every_call": {
+          "description": "Ask `with_options` of every call to the symbol, not of one.\n\nWithout it, one call carrying the options satisfies the file -- which is\nthe question issue #164 asked, about a suite where the call is made once.\nA file declaring three routes, each a `useCaseRoute({ ... })`, asks a\ndifferent one: whether *each* declares its `doc`. With it, every call\nshort of the options is a finding of its own, at its call site.\nIssue #201.\n\nRefused without `with_options`: every call carrying nothing in\nparticular is the rule with the field left out.",
+          "type": "boolean"
         }
       },
       "additionalProperties": false,

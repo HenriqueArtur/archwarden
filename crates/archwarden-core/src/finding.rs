@@ -316,6 +316,11 @@ pub enum Expectation {
         /// statement the rule is making.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         with_options: Vec<RequiredOption>,
+        /// Whether every call has to carry them, rather than one call in the
+        /// file. Absent from the JSON when it is not, which is what every rule
+        /// written before issue #201 is.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        every_call: bool,
     },
 }
 

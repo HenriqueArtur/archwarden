@@ -17,6 +17,20 @@ saying so.
 
 ## [Unreleased]
 
+### Added
+
+- **`must_call.every_call` — the options asked of every call, not of one.**
+  `with_options` is satisfied by one call in the file carrying the keys, which
+  is what a test suite's setup call asks. A file of several factory calls —
+  three `useCaseRoute({ ... })`, each owing its `doc` — asks whether *each*
+  does, and the first call answered for the rest. With `"every_call": true`,
+  every call short of the options is a finding at its own call site, naming the
+  key it is missing. An argument that is not an object literal and a key that
+  arrives only through a spread are findings, as they already were. Refused
+  without `with_options`. `agent-guide`, `scaffold` and the report say *on every
+  call*; `scaffold --format json` carries `"every_call": true` and leaves it out
+  otherwise. Issue #201, decision 45.
+
 ## [0.39.0] — 2026-12-21
 
 **Two more harnesses, and nothing an existing config reports changes.**

@@ -146,6 +146,21 @@ pub(super) fn require_name(rule: &RuleId, name: &str) -> Result<String, CompileE
     Ok(name.to_owned())
 }
 
+/// `must_call.every_call`, refused when there is nothing to ask of every call.
+///
+/// Every call carrying no options in particular is every call, which the rule
+/// with the field left out already asks for. A field that changes nothing is a
+/// field somebody reads as changing something. Issue #201.
+pub(super) fn every_call(
+    rule: &RuleId,
+    must_call: &crate::rule::MustCall,
+) -> Result<bool, CompileError> {
+    if must_call.every_call && must_call.with_options.is_empty() {
+        return Err(CompileError::EveryCallWithNoOptions { rule: rule.clone() });
+    }
+    Ok(must_call.every_call)
+}
+
 pub(super) fn pattern(
     rule: &RuleId,
     field: &'static str,

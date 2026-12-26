@@ -1091,9 +1091,23 @@ mod tests {
             symbol: "Event.save".to_owned(),
             imported_from: "@org/domain".to_owned(),
             with_options: Vec::new(),
+            every_call: false,
         });
         assert!(call.contains("Event.save"), "{call}");
         assert!(call.contains("@org/domain"), "{call}");
+        assert!(!call.contains("every call"), "{call}");
+
+        // Issue #201: and when every call has to carry the options, it says so.
+        let every = describe_expectation(&Expectation::RequiredCall {
+            symbol: "defineUseCase".to_owned(),
+            imported_from: "./define".to_owned(),
+            with_options: vec![archwarden_core::finding::RequiredOption {
+                key: "audit".to_owned(),
+                value: None,
+            }],
+            every_call: true,
+        });
+        assert!(every.ends_with("passing `audit`, on every call"), "{every}");
 
         let forbidden = describe_expectation(&Expectation::ForbiddenImport {
             patterns: vec!["packages/domain/**".to_owned()],

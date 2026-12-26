@@ -400,13 +400,15 @@ pub(crate) fn describe_expectation(expectation: &Expectation) -> String {
             symbol,
             imported_from,
             with_options,
+            every_call,
         } => format!(
-            "a call to `{symbol}`, imported from `{imported_from}`{}",
+            "a call to `{symbol}`, imported from `{imported_from}`{}{}",
             archwarden_api::guide::passing(
                 with_options
                     .iter()
                     .map(|option| (&option.key, option.value.as_ref()))
-            )
+            ),
+            archwarden_api::guide::on_every_call(*every_call)
         ),
         other => format!("{other:?}"),
     }

@@ -1427,6 +1427,8 @@ symbol source.
   This disambiguates same-named functions from different packages.
 - `must_call.with_options` — options the call must be given. Optional; without
   it the rule is exactly what it was.
+- `must_call.every_call` — ask `with_options` of every call to the symbol, not
+  of one. Optional, default `false`, and refused without `with_options`.
 
 **When the call alone is not the statement**:
 
@@ -1462,7 +1464,47 @@ varies, a rule made to name one would be naming something it does not care
 about.
 
 One call has to carry all of them — `factory({ a })` beside `factory({ b })` is
-two calls, and the rule is a sentence about one. A value the reader cannot see
+two calls, and the rule is a sentence about one.
+
+### `every_call`: when each call is its own statement
+
+By default one call carrying the options satisfies the file, which is the
+question a test suite asks: *was this spec set up in memory?* A file declaring
+several things through a factory asks a different one:
+
+```ts
+export const List = useCaseRoute({ use_case: ListClients, doc: { summary: "…" } });
+export const Create = useCaseRoute({ use_case: CreateClient }); // no `doc`
+```
+
+The first call carrying `doc` says nothing about the second. With
+`"every_call": true`, every call to the symbol short of the options is a
+finding of its own, **at its call site**, naming the first key that call is
+missing:
+
+```json
+"must_call": {
+  "symbol": "defineUseCase",
+  "imported_from": "packages/application/src/__UseCase__/define",
+  "with_options": ["audit"],
+  "every_call": true
+}
+```
+
+The two shapes a hand-written lint for this usually has to special-case are
+findings here with no extra configuration, because of how the keys are read:
+
+- **An argument that is not an object literal** — `defineUseCase(definition)` —
+  records no keys, so it carries none of them. Its keys are in another place,
+  and a rule passing a call it cannot read would be guessing.
+- **A spread** — `defineUseCase({ ...base, name })` — counts only the keys
+  written in the literal. `audit` arriving through `base` is not visible at the
+  call, so write it there.
+
+A file making no call at all is still reported for that, with or without the
+field: `every_call` is about the calls a file makes. The baseline holds one
+entry per file and rule (decision 45), so a legacy file with three short calls
+is one accepted entry that stays until the last of them is fixed. Issue #201. A value the reader cannot see
 at the call site (a variable, an expression) does not satisfy a rule that names
 one: the fact records it as absent rather than guessed, and treating absent as
 a match would pass a call archwarden cannot read.

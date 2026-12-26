@@ -232,6 +232,7 @@ pub fn engines_for(config: &CompiledConfig) -> Vec<Box<dyn RuleEngine>> {
                     symbol,
                     imported_from,
                     with_options,
+                    every_call,
                     except,
                 } => Box::new(call_obligation::CallObligationEngine::build(
                     rule,
@@ -239,6 +240,7 @@ pub fn engines_for(config: &CompiledConfig) -> Vec<Box<dyn RuleEngine>> {
                     symbol,
                     imported_from,
                     with_options,
+                    *every_call,
                     except,
                 )),
             }
@@ -323,6 +325,7 @@ mod tests {
             symbol: "Event.save".to_owned(),
             imported_from: "@org/domain/event".to_owned(),
             with_options: Vec::new(),
+            every_call: false,
             except: PathSet::default(),
         }
     }
